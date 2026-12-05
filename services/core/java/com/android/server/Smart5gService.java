@@ -526,6 +526,7 @@ public class Smart5gService extends SystemService {
         }
 
         dlog("Active subs changed, now: " + Arrays.toString(newSubIds));
+        final SparseArray<SubscriptionState> previous = mSubscriptions.clone();
         unregisterSubscriptionCallbacks();
         cancelAllPendingDisables();
         mSubscriptions.clear();
@@ -533,7 +534,11 @@ public class Smart5gService extends SystemService {
 
         final ContentResolver resolver = mContext.getContentResolver();
         for (int subId : newSubIds) {
+            final SubscriptionState oldSub = previous.get(subId);
             final SubscriptionState sub = new SubscriptionState(subId);
+            if (oldSub != null) {
+                sub.appliedRestriction = oldSub.appliedRestriction;
+            }
             mSubscriptions.put(subId, sub);
             migrateLegacySettingIfNeeded(subId);
             resolver.registerContentObserver(Settings.Global.getUriFor(SMART_5G + subId), false,
@@ -718,7 +723,9 @@ public class Smart5gService extends SystemService {
                 scheduleDisable(sub);
             } else {
                 cancelPendingDisable(sub);
-                set5gAllowed(sub, true, allowPowerReasonFallback);
+                if (sub.appliedRestriction != RESTRICTION_NONE) {
+                    set5gAllowed(sub, true, allowPowerReasonFallback);
+                }
             }
         }
     }
@@ -946,14 +953,13 @@ public class Smart5gService extends SystemService {
                     }
                     return;
                 }
-                final int endcResult = setNrDualConnectivityState(tm, sub, true);
-                if (endcResult == ENDC_RESULT_SUCCESS || endcResult == ENDC_RESULT_UNCHANGED) {
-                    sub.appliedRestriction = RESTRICTION_NONE;
-                    return;
-                }
-                if (endcResult == ENDC_RESULT_UNSUPPORTED && allowPowerReasonFallback) {
-                    set5gAllowedForPowerReason(tm, sub.subId, true);
-                    sub.appliedRestriction = RESTRICTION_NONE;
+                if (sub.appliedRestriction == RESTRICTION_ENDC) {
+                    final int endcResult = setNrDualConnectivityState(tm, sub, true);
+                    if (endcResult == ENDC_RESULT_SUCCESS
+                            || endcResult == ENDC_RESULT_UNCHANGED
+                            || endcResult == ENDC_RESULT_UNSUPPORTED) {
+                        sub.appliedRestriction = RESTRICTION_NONE;
+                    }
                 }
                 return;
             }

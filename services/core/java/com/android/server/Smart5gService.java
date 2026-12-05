@@ -125,6 +125,8 @@ public class Smart5gService extends SystemService {
     private boolean mIsDeviceIdleMode;
     private boolean mIsPowerSaveMode;
     private boolean mIsThermalRestricted;
+    private boolean mHasTetheredInterfaces;
+    private boolean mIsTetheringUpstreamCellular;
     private boolean mIsTetheringActive;
     private boolean mIsGameActive;
     private boolean mIsHighTraffic = true;
@@ -133,6 +135,7 @@ public class Smart5gService extends SystemService {
     private int mActiveDataSubId = INVALID_SUBSCRIPTION_ID;
     private boolean mHasActiveDataSubIdCallback;
     private Network mDefaultNetwork;
+    private LinkProperties mDefaultLinkProperties;
     private List<String> mCellularInterfaces = List.of();
     private long mLastTrafficSampleElapsed;
     private boolean mIsPostCallGuardActive;
@@ -192,10 +195,12 @@ public class Smart5gService extends SystemService {
             new ConnectivityManager.NetworkCallback() {
         @Override
         public void onAvailable(Network network) {
-            mDefaultNetwork = network;
-            updateDefaultNetworkState(network,
-                    mConnectivityManager.getNetworkCapabilities(network));
-            updateCellularInterface(network, mConnectivityManager.getLinkProperties(network));
+            if (!network.equals(mDefaultNetwork)) {
+                mDefaultNetwork = network;
+                mDefaultLinkProperties = null;
+                mDefaultNetworkState = DEFAULT_NETWORK_NONE;
+                setCellularInterfaces(List.of());
+            }
         }
 
         @Override
@@ -207,6 +212,10 @@ public class Smart5gService extends SystemService {
 
         @Override
         public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
+            if (!network.equals(mDefaultNetwork)) {
+                return;
+            }
+            mDefaultLinkProperties = linkProperties;
             updateCellularInterface(network, linkProperties);
         }
 
@@ -217,6 +226,7 @@ public class Smart5gService extends SystemService {
             }
             dlog("Default network lost");
             mDefaultNetwork = null;
+            mDefaultLinkProperties = null;
             mDefaultNetworkState = DEFAULT_NETWORK_NONE;
             setCellularInterfaces(List.of());
             reevaluate();
@@ -252,6 +262,16 @@ public class Smart5gService extends SystemService {
             if (intent.getData() != null) {
                 mGamePackageCache.remove(intent.getData().getSchemeSpecificPart());
             }
+            final int uid = intent.getIntExtra(Intent.EXTRA_UID, Process.INVALID_UID);
+            if (uid != Process.INVALID_UID) {
+                if (mForegroundGameUids.contains(uid) && !isGameUid(uid)) {
+                    mForegroundGameUids.remove(uid);
+                    updateGameActiveState();
+                }
+            } else if (!mForegroundGameUids.isEmpty()
+                    && mForegroundGameUids.removeIf(fgUid -> !isGameUid(fgUid))) {
+                updateGameActiveState();
+            }
         }
     };
 
@@ -259,16 +279,25 @@ public class Smart5gService extends SystemService {
             new TetheringManager.TetheringEventCallback() {
         @Override
         public void onTetheredInterfacesChanged(List<String> interfaces) {
-            final boolean active = !interfaces.isEmpty();
-            if (active == mIsTetheringActive) {
-                return;
+            mHasTetheredInterfaces = interfaces != null && !interfaces.isEmpty();
+            updateTetheringActiveState();
+        }
+
+        @Override
+        public void onUpstreamChanged(Network network) {
+            boolean cellular = false;
+            if (network != null) {
+                try {
+                    final NetworkCapabilities caps =
+                            mConnectivityManager.getNetworkCapabilities(network);
+                    cellular = caps != null
+                            && caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+                } catch (RuntimeException e) {
+                    Slog.w(TAG, "Unable to read tethering upstream capabilities", e);
+                }
             }
-            mIsTetheringActive = active;
-            dlog("Tethering active: " + active);
-            if (active) {
-                cancelAllPendingDisables();
-            }
-            reevaluate();
+            mIsTetheringUpstreamCellular = cellular;
+            updateTetheringActiveState();
         }
     };
 
@@ -488,6 +517,19 @@ public class Smart5gService extends SystemService {
         reevaluate();
     }
 
+    private void updateTetheringActiveState() {
+        final boolean active = mHasTetheredInterfaces && mIsTetheringUpstreamCellular;
+        if (active == mIsTetheringActive) {
+            return;
+        }
+        mIsTetheringActive = active;
+        dlog("Tethering active: " + active);
+        if (active) {
+            cancelAllPendingDisables();
+        }
+        reevaluate();
+    }
+
     private void updateDefaultNetworkState(Network network, NetworkCapabilities caps) {
         if (caps == null) {
             return;
@@ -495,10 +537,17 @@ public class Smart5gService extends SystemService {
         mDefaultNetwork = network;
         final int state = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
                 ? DEFAULT_NETWORK_CELLULAR : DEFAULT_NETWORK_NON_CELLULAR;
+        boolean interfacesChanged = false;
         if (state != DEFAULT_NETWORK_CELLULAR) {
-            setCellularInterfaces(List.of());
+            interfacesChanged = setCellularInterfaces(List.of());
+        } else if (mDefaultLinkProperties != null) {
+            interfacesChanged = setCellularInterfaces(
+                    mDefaultLinkProperties.getAllInterfaceNames());
         }
         if (state == mDefaultNetworkState) {
+            if (interfacesChanged) {
+                reevaluate();
+            }
             return;
         }
         mDefaultNetworkState = state;
@@ -796,14 +845,14 @@ public class Smart5gService extends SystemService {
         if (mIsThermalRestricted) {
             return true;
         }
-        if (isNonDataSub(sub.subId)) {
+        if (isNonDefaultDataSub(sub.subId)) {
+            return true;
+        }
+        if (!isDataConnectionAllowed(sub.subId)) {
             return true;
         }
         if (mIsTetheringActive) {
             return false;
-        }
-        if (!isDataConnectionAllowed(sub.subId)) {
-            return true;
         }
         if (mIsPowerSaveMode) {
             return true;
@@ -821,13 +870,13 @@ public class Smart5gService extends SystemService {
     }
 
     private boolean hasHardDisableReason(SubscriptionState sub) {
-        return mIsThermalRestricted || isNonDataSub(sub.subId) || mIsPowerSaveMode;
+        return mIsThermalRestricted || isNonDefaultDataSub(sub.subId) || mIsPowerSaveMode;
     }
 
-    private boolean isNonDataSub(int subId) {
-        final int activeDataSubId = getActiveDataSubId();
-        return SubscriptionManager.isValidSubscriptionId(activeDataSubId)
-                && subId != activeDataSubId;
+    private boolean isNonDefaultDataSub(int subId) {
+        final int defaultDataSubId = SubscriptionManager.getDefaultDataSubscriptionId();
+        return SubscriptionManager.isValidSubscriptionId(defaultDataSubId)
+                && subId != defaultDataSubId;
     }
 
     private boolean isServingCellEndcCapable(int subId) {

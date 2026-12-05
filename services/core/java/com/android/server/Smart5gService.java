@@ -18,12 +18,13 @@
 package com.android.server;
 
 import static android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED;
-import static android.provider.Settings.Global.MOBILE_DATA;
 import static android.provider.Settings.Global.SMART_5G;
 import static android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID;
 import static android.telephony.TelephonyManager.ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED;
 import static android.telephony.TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_POWER;
 import static android.telephony.TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_USER;
+import static android.telephony.TelephonyManager.NETWORK_TYPE_BITMASK_NR;
+import static android.telephony.TelephonyManager.NETWORK_TYPE_BITMASK_UNKNOWN;
 
 import android.app.ActivityManager;
 import android.app.AlarmManager;
@@ -61,7 +62,6 @@ import android.telephony.TelephonyManager;
 import android.util.Slog;
 import android.util.SparseArray;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -77,18 +77,14 @@ public class Smart5gService extends SystemService {
     private static final String TAG = "Smart5gService";
     private static final boolean DEBUG = Build.IS_DEBUGGABLE;
 
-    private static final long DISABLE_DELAY_MS = 5_000;
-    private static final long DISABLE_COOLDOWN_MS = 60_000;
-    private static final long POST_CALL_GUARD_MS = 4_000;
-    private static final long CALL_STATE_RETRY_DELAY_MS = 2_000;
-    private static final int MAX_CALL_STATE_RETRIES = 3;
-    private static final long TRAFFIC_POLL_INTERVAL_MS = 3_000;
-    private static final long TRAFFIC_THRESHOLD_BYTES_PER_SECOND = 1024 * 1024L;
-    private static final long TRAFFIC_MARGIN_BYTES_PER_SECOND = 200 * 1024L;
-    private static final long TRAFFIC_HIGH_BYTES_PER_SECOND =
-            TRAFFIC_THRESHOLD_BYTES_PER_SECOND + TRAFFIC_MARGIN_BYTES_PER_SECOND;
-    private static final long TRAFFIC_LOW_BYTES_PER_SECOND =
-            TRAFFIC_THRESHOLD_BYTES_PER_SECOND - TRAFFIC_MARGIN_BYTES_PER_SECOND;
+    private static final long DISABLE_DELAY_MS = 5_000L;
+    private static final long DISABLE_COOLDOWN_MS = 60_000L;
+    private static final long POST_CALL_GUARD_MS = 4_000L;
+    private static final long TRAFFIC_POLL_INTERVAL_MS = 3_000L;
+    private static final long TRAFFIC_HIGH_BPS = 1224 * 1024L;
+    private static final long TRAFFIC_LOW_BPS = 824 * 1024L;
+    private static final int HIGH_TRAFFIC_SAMPLES_REQUIRED = 2;
+    private static final long UNKNOWN_BITMASK = -1L;
 
     private static final int DEFAULT_NETWORK_NONE = 0;
     private static final int DEFAULT_NETWORK_CELLULAR = 1;
@@ -99,20 +95,54 @@ public class Smart5gService extends SystemService {
     private static final int NR_MODE_NONE = 1;
     private static final int NR_MODE_NSA = 2;
     private static final int NR_MODE_SA = 3;
+
     private static final int RESTRICTION_NONE = 0;
     private static final int RESTRICTION_ENDC = 1;
-    private static final int RESTRICTION_POWER = 2;
-    private static final int ENDC_RESULT_SUCCESS = 0;
-    private static final int ENDC_RESULT_UNCHANGED = 1;
-    private static final int ENDC_RESULT_UNSUPPORTED = 2;
-    private static final int ENDC_RESULT_TRANSIENT_ERROR = 3;
+    private static final int RESTRICTION_SA_POWER = 2;
+    private static final int RESTRICTION_LEGACY_POWER = 3;
+
+    private static final int ENDC_SUCCESS = 0;
+    private static final int ENDC_UNCHANGED = 1;
+    private static final int ENDC_UNSUPPORTED = 2;
+    private static final int ENDC_TRANSIENT_ERROR = 3;
+
+    private enum FreezeReason {
+        CALL_UNINITIALIZED("call_state_uninitialized"),
+        CELLULAR_CALL("cellular_call"),
+        POST_CALL_GUARD("post_call_guard");
+
+        final String label;
+        FreezeReason(String label) { this.label = label; }
+    }
+
+    private enum Reason {
+        ALLOW_DISABLED(false, "smart_5g_off"),
+        ALLOW_USER_MODE(false, "user_mode_ineligible"),
+        DISABLE_THERMAL(true, "thermal_severe"),
+        DISABLE_NON_DDS(true, "non_dds"),
+        DISABLE_DATA_OFF(true, "data_disabled"),
+        ALLOW_TETHERING(false, "cellular_tethering"),
+        DISABLE_BATTERY_SAVER(true, "battery_saver"),
+        DISABLE_SCREEN_OFF(true, "screen_off"),
+        DISABLE_DOZE(true, "device_idle"),
+        DISABLE_NON_CELLULAR(true, "non_cellular_default"),
+        ALLOW_SA_ACTIVE(false, "sa_context_clear"),
+        ALLOW_NO_DEFAULT_NET(false, "no_default_network"),
+        ALLOW_GAME(false, "foreground_game"),
+        ALLOW_HIGH_TRAFFIC(false, "high_traffic"),
+        ALLOW_NOT_NR(false, "non_nr_cell"),
+        DISABLE_LOW_TRAFFIC(true, "low_traffic");
+
+        final boolean disable;
+        final String label;
+        Reason(boolean disable, String label) { this.disable = disable; this.label = label; }
+    }
 
     private final Context mContext;
     private final ServiceThread mHandlerThread;
     private final Handler mHandler;
     private final Executor mHandlerExecutor;
     private final SparseArray<SubscriptionState> mSubscriptions = new SparseArray<>();
-    private final List<Runnable> mRuntimeCleanupActions = new ArrayList<>();
     private final Map<String, Long> mInterfaceByteBaselines = new HashMap<>();
     private final Map<String, Boolean> mGamePackageCache = new HashMap<>();
     private final Set<Integer> mForegroundGameUids = new HashSet<>();
@@ -132,75 +162,70 @@ public class Smart5gService extends SystemService {
     private boolean mIsTetheringUpstreamCellular;
     private boolean mIsTetheringActive;
     private boolean mIsGameActive;
-    private boolean mIsHighTraffic = true;
+    private boolean mIsHighTraffic;
+    private int mHighTrafficSamples;
     private boolean mIsTrafficMonitoring;
     private boolean mIsRuntimeMonitoringActive;
+    private boolean mIsShuttingDown;
+    private boolean mIsPostCallGuardActive;
     private int mDefaultNetworkState = DEFAULT_NETWORK_NONE;
+    private int mDefaultDataSubId = INVALID_SUBSCRIPTION_ID;
     private int mActiveDataSubId = INVALID_SUBSCRIPTION_ID;
-    private boolean mHasActiveDataSubIdCallback;
     private Network mDefaultNetwork;
     private LinkProperties mDefaultLinkProperties;
     private List<String> mCellularInterfaces = List.of();
     private long mLastTrafficSampleElapsed;
-    private boolean mIsPostCallGuardActive;
 
     private final Runnable mPostCallGuardRunnable = () -> {
         mIsPostCallGuardActive = false;
-        if (!mIsRuntimeMonitoringActive) {
-            return;
+        if (mIsRuntimeMonitoringActive) {
+            dlog("Post-call guard ended");
+            reevaluate();
         }
-        dlog("Post-call guard ended");
-        reevaluate();
     };
 
     private final PowerManager.OnThermalStatusChangedListener mThermalStatusListener = status -> {
-        if (!mIsRuntimeMonitoringActive) {
-            return;
-        }
+        if (!mIsRuntimeMonitoringActive) return;
         final boolean restricted = status >= PowerManager.THERMAL_STATUS_SEVERE;
-        if (restricted == mIsThermalRestricted) {
-            return;
-        }
+        if (restricted == mIsThermalRestricted) return;
         mIsThermalRestricted = restricted;
         dlog("Thermal restriction active: " + restricted);
         reevaluate();
     };
 
     private final ContentObserver mSmart5gSettingObserver;
-    private final ContentObserver mMobileDataSettingObserver;
 
     private final BroadcastReceiver mIntentReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (!mIsRuntimeMonitoringActive) {
-                return;
-            }
+            if (!mIsRuntimeMonitoringActive || intent.getAction() == null) return;
             final String action = intent.getAction();
             dlog("received intent: " + action);
             switch (action) {
-                case Intent.ACTION_SCREEN_ON:
+                case Intent.ACTION_SCREEN_ON -> {
                     mIsInteractive = mPowerManager.isInteractive();
-                    mIsHighTraffic = true;
+                    mIsHighTraffic = false;
+                    mHighTrafficSamples = 0;
                     cancelAllPendingDisables();
                     reevaluate();
-                    break;
-                case Intent.ACTION_SCREEN_OFF:
+                }
+                case Intent.ACTION_SCREEN_OFF -> {
                     mIsInteractive = mPowerManager.isInteractive();
+                    mIsHighTraffic = false;
+                    mHighTrafficSamples = 0;
                     reevaluate();
-                    break;
-                case PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED:
+                }
+                case PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                     mIsDeviceIdleMode = mPowerManager.isDeviceIdleMode();
                     reevaluate();
-                    break;
-                case ACTION_POWER_SAVE_MODE_CHANGED:
+                }
+                case ACTION_POWER_SAVE_MODE_CHANGED -> {
                     mIsPowerSaveMode = mPowerManager.isPowerSaveMode();
                     reevaluate();
-                    break;
-                case ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED:
-                    refreshActiveDataSubIdFromFallback();
-                    break;
-                default:
-                    Slog.e(TAG, "Unhandled intent: " + action);
+                }
+                case ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED -> refreshDefaultDataSubId();
+                case Intent.ACTION_SHUTDOWN -> handleShutdown();
+                default -> Slog.e(TAG, "Unhandled intent: " + action);
             }
         }
     };
@@ -209,41 +234,47 @@ public class Smart5gService extends SystemService {
             new ConnectivityManager.NetworkCallback() {
         @Override
         public void onAvailable(Network network) {
-            if (!mIsRuntimeMonitoringActive) {
-                return;
-            }
-            if (!network.equals(mDefaultNetwork)) {
-                mDefaultNetwork = network;
-                mDefaultLinkProperties = null;
-                mDefaultNetworkState = DEFAULT_NETWORK_NONE;
-                setCellularInterfaces(List.of());
-            }
+            if (!mIsRuntimeMonitoringActive || network.equals(mDefaultNetwork)) return;
+            mDefaultNetwork = network;
+            mDefaultLinkProperties = null;
+            mDefaultNetworkState = DEFAULT_NETWORK_NONE;
+            setCellularInterfaces(List.of());
         }
 
         @Override
         public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
-            if (!mIsRuntimeMonitoringActive) {
+            if (!mIsRuntimeMonitoringActive || !network.equals(mDefaultNetwork) || caps == null) {
                 return;
             }
-            if (network.equals(mDefaultNetwork)) {
-                updateDefaultNetworkState(network, caps);
+            final int state = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    ? DEFAULT_NETWORK_CELLULAR : DEFAULT_NETWORK_NON_CELLULAR;
+            final boolean ifacesChanged = state != DEFAULT_NETWORK_CELLULAR
+                    ? setCellularInterfaces(List.of())
+                    : (mDefaultLinkProperties != null
+                            && setCellularInterfaces(mDefaultLinkProperties.getAllInterfaceNames()));
+            if (state == mDefaultNetworkState) {
+                if (ifacesChanged) reevaluate();
+                return;
             }
+            mDefaultNetworkState = state;
+            dlog("Default network is "
+                    + (state == DEFAULT_NETWORK_CELLULAR ? "cellular" : "non-cellular"));
+            reevaluate();
         }
 
         @Override
-        public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
-            if (!mIsRuntimeMonitoringActive || !network.equals(mDefaultNetwork)) {
-                return;
+        public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
+            if (!mIsRuntimeMonitoringActive || !network.equals(mDefaultNetwork)) return;
+            mDefaultLinkProperties = lp;
+            if (mDefaultNetworkState == DEFAULT_NETWORK_CELLULAR
+                    && setCellularInterfaces(lp != null ? lp.getAllInterfaceNames() : List.of())) {
+                reevaluate();
             }
-            mDefaultLinkProperties = linkProperties;
-            updateCellularInterface(network, linkProperties);
         }
 
         @Override
         public void onLost(Network network) {
-            if (!mIsRuntimeMonitoringActive || !network.equals(mDefaultNetwork)) {
-                return;
-            }
+            if (!mIsRuntimeMonitoringActive || !network.equals(mDefaultNetwork)) return;
             dlog("Default network lost");
             mDefaultNetwork = null;
             mDefaultLinkProperties = null;
@@ -256,32 +287,39 @@ public class Smart5gService extends SystemService {
     private final SubscriptionManager.OnSubscriptionsChangedListener mSubListener =
             new SubscriptionManager.OnSubscriptionsChangedListener() {
         @Override
-        public void onSubscriptionsChanged() {
-            updateSubscriptions();
-        }
+        public void onSubscriptionsChanged() { updateSubscriptions(); }
     };
 
-    private final ActiveDataSubscriptionCallback mActiveDataSubscriptionCallback =
-            new ActiveDataSubscriptionCallback();
+    private final TelephonyCallback mActiveDataSubCallback = new ActiveDataSubCallback();
 
     private final UidObserver mUidObserver = new UidObserver() {
         @Override
-        public void onUidStateChanged(int uid, int procState, long procStateSeq, int capability) {
-            mHandler.post(() -> handleUidStateChanged(uid, procState));
+        public void onUidStateChanged(int uid, int procState, long seq, int capability) {
+            mHandler.post(() -> {
+                if (!mIsRuntimeMonitoringActive) return;
+                if (procState == ActivityManager.PROCESS_STATE_TOP && isGameUid(uid)) {
+                    mForegroundGameUids.add(uid);
+                } else {
+                    mForegroundGameUids.remove(uid);
+                }
+                updateGameActiveState();
+            });
         }
 
         @Override
         public void onUidGone(int uid, boolean disabled) {
-            mHandler.post(() -> handleUidGone(uid));
+            mHandler.post(() -> {
+                if (!mIsRuntimeMonitoringActive) return;
+                mForegroundGameUids.remove(uid);
+                updateGameActiveState();
+            });
         }
     };
 
     private final BroadcastReceiver mPackageReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (!mIsRuntimeMonitoringActive) {
-                return;
-            }
+            if (!mIsRuntimeMonitoringActive) return;
             if (intent.getData() != null) {
                 mGamePackageCache.remove(intent.getData().getSchemeSpecificPart());
             }
@@ -298,22 +336,18 @@ public class Smart5gService extends SystemService {
         }
     };
 
-    private final TetheringManager.TetheringEventCallback mTetheringEventCallback =
+    private final TetheringManager.TetheringEventCallback mTetheringCallback =
             new TetheringManager.TetheringEventCallback() {
         @Override
         public void onTetheredInterfacesChanged(List<String> interfaces) {
-            if (!mIsRuntimeMonitoringActive) {
-                return;
-            }
+            if (!mIsRuntimeMonitoringActive) return;
             mHasTetheredInterfaces = interfaces != null && !interfaces.isEmpty();
             updateTetheringActiveState();
         }
 
         @Override
         public void onUpstreamChanged(Network network) {
-            if (!mIsRuntimeMonitoringActive) {
-                return;
-            }
+            if (!mIsRuntimeMonitoringActive) return;
             boolean cellular = false;
             if (network != null) {
                 try {
@@ -337,45 +371,49 @@ public class Smart5gService extends SystemService {
                 stopTrafficMonitoring();
                 return;
             }
-
             final long now = SystemClock.elapsedRealtime();
             final long timeDelta = now - mLastTrafficSampleElapsed;
             long totalDelta = 0;
             boolean hasValidDelta = false;
-            for (String interfaceName : mCellularInterfaces) {
-                final long rxBytes;
-                final long txBytes;
+            for (String iface : mCellularInterfaces) {
+                final long rx;
+                final long tx;
                 try {
-                    rxBytes = TrafficStats.getRxBytes(interfaceName);
-                    txBytes = TrafficStats.getTxBytes(interfaceName);
+                    rx = TrafficStats.getRxBytes(iface);
+                    tx = TrafficStats.getTxBytes(iface);
                 } catch (RuntimeException e) {
-                    Slog.w(TAG, "Unable to read traffic stats for " + interfaceName, e);
-                    mInterfaceByteBaselines.remove(interfaceName);
+                    Slog.w(TAG, "Unable to read traffic stats for " + iface, e);
+                    mInterfaceByteBaselines.remove(iface);
                     continue;
                 }
-                if (rxBytes < 0 || txBytes < 0) {
-                    mInterfaceByteBaselines.remove(interfaceName);
+                if (rx < 0 || tx < 0) {
+                    mInterfaceByteBaselines.remove(iface);
                     continue;
                 }
-                final long currentBytes = rxBytes + txBytes;
-                final Long previousBytes = mInterfaceByteBaselines.put(interfaceName, currentBytes);
-                if (previousBytes != null && currentBytes >= previousBytes) {
-                    totalDelta += currentBytes - previousBytes;
+                final long cur = rx + tx;
+                final Long prev = mInterfaceByteBaselines.put(iface, cur);
+                if (prev != null && cur >= prev) {
+                    totalDelta += cur - prev;
                     hasValidDelta = true;
                 }
             }
             if (hasValidDelta && timeDelta > 0) {
-                final long bytesPerSecond = (long) (totalDelta * 1000.0 / timeDelta);
-                final boolean wasHighTraffic = mIsHighTraffic;
-                if (bytesPerSecond >= TRAFFIC_HIGH_BYTES_PER_SECOND) {
-                    mIsHighTraffic = true;
-                } else if (bytesPerSecond <= TRAFFIC_LOW_BYTES_PER_SECOND) {
-                    mIsHighTraffic = false;
+                final long bps = (long) (totalDelta * 1000.0 / timeDelta);
+                final boolean wasHigh = mIsHighTraffic;
+                if (bps >= TRAFFIC_HIGH_BPS) {
+                    if (!mIsHighTraffic && ++mHighTrafficSamples >= HIGH_TRAFFIC_SAMPLES_REQUIRED) {
+                        mIsHighTraffic = true;
+                    }
+                } else {
+                    mHighTrafficSamples = 0;
+                    if (bps <= TRAFFIC_LOW_BPS) mIsHighTraffic = false;
                 }
-                if (wasHighTraffic != mIsHighTraffic) {
-                    dlog("Mobile traffic rate=" + bytesPerSecond + " high=" + mIsHighTraffic);
+                if (wasHigh != mIsHighTraffic) {
+                    dlog("Mobile traffic rate=" + bps + " high=" + mIsHighTraffic);
                     reevaluate();
                 }
+            } else {
+                mHighTrafficSamples = 0;
             }
             mLastTrafficSampleElapsed = now;
             mHandler.postDelayed(this, TRAFFIC_POLL_INTERVAL_MS);
@@ -394,62 +432,49 @@ public class Smart5gService extends SystemService {
             public void onChange(boolean selfChange) {
                 dlog("Smart5gSettingObserver: onChange");
                 for (int i = 0; i < mSubscriptions.size(); i++) {
-                    mSubscriptions.valueAt(i).smart5gEnabled = null;
+                    final SubscriptionState sub = mSubscriptions.valueAt(i);
+                    final boolean wasEnabled = sub.smart5gEnabled;
+                    sub.smart5gEnabled = readSmart5gSetting(sub.subId);
+                    if (!wasEnabled && sub.smart5gEnabled && mIsRuntimeMonitoringActive) {
+                        reconcilePowerRestrictionIfManaged(sub);
+                    }
                 }
                 updateRuntimeMonitoringState();
             }
         };
-        mMobileDataSettingObserver = new ContentObserver(mHandler) {
-            @Override
-            public void onChange(boolean selfChange) {
-                if (!mIsRuntimeMonitoringActive) {
-                    return;
-                }
-                dlog("MobileDataSettingObserver: onChange");
-                for (int i = 0; i < mSubscriptions.size(); i++) {
-                    refreshDataConnectionAllowed(mSubscriptions.valueAt(i));
-                }
-                reevaluate();
-            }
-        };
     }
 
     @Override
-    public void onStart() {
-        Slog.v(TAG, "Starting Smart5gService");
-        publishLocalService(Smart5gService.class, this);
-    }
+    public void onStart() { Slog.v(TAG, "Starting Smart5gService"); }
 
     @Override
     public void onBootPhase(int phase) {
         if (phase == SystemService.PHASE_SYSTEM_SERVICES_READY) {
-            mHandler.post(this::initializeSystemServices);
+            mHandler.post(() -> {
+                mTelephonyManager = mContext.getSystemService(TelephonyManager.class);
+                mSubManager = mContext.getSystemService(SubscriptionManager.class);
+                mConnectivityManager = mContext.getSystemService(ConnectivityManager.class);
+                mTetheringManager = mContext.getSystemService(TetheringManager.class);
+                mPowerManager = mContext.getSystemService(PowerManager.class);
+                mAlarmManager = mContext.getSystemService(AlarmManager.class);
+            });
         } else if (phase == SystemService.PHASE_BOOT_COMPLETED) {
-            mHandler.post(this::startMonitoring);
+            mHandler.post(() -> {
+                dlog("onBootPhase PHASE_BOOT_COMPLETED");
+                mSubManager.addOnSubscriptionsChangedListener(mHandlerExecutor, mSubListener);
+                updateSubscriptions();
+            });
         }
     }
 
-    private void initializeSystemServices() {
-        mTelephonyManager = mContext.getSystemService(TelephonyManager.class);
-        mSubManager = mContext.getSystemService(SubscriptionManager.class);
-        mConnectivityManager = mContext.getSystemService(ConnectivityManager.class);
-        mTetheringManager = mContext.getSystemService(TetheringManager.class);
-        mPowerManager = mContext.getSystemService(PowerManager.class);
-        mAlarmManager = mContext.getSystemService(AlarmManager.class);
-    }
-
-    private void startMonitoring() {
-        dlog("onBootPhase PHASE_BOOT_COMPLETED");
-        mSubManager.addOnSubscriptionsChangedListener(mHandlerExecutor, mSubListener);
-        updateSubscriptions();
+    private boolean readSmart5gSetting(int subId) {
+        return Settings.Global.getInt(mContext.getContentResolver(), SMART_5G + subId, 0) == 1;
     }
 
     private boolean shouldKeepRuntimeMonitorsActive() {
         for (int i = 0; i < mSubscriptions.size(); i++) {
             final SubscriptionState sub = mSubscriptions.valueAt(i);
-            if (isEnabled(sub.subId) || sub.appliedRestriction != RESTRICTION_NONE) {
-                return true;
-            }
+            if (sub.smart5gEnabled || sub.appliedRestriction != RESTRICTION_NONE) return true;
         }
         return false;
     }
@@ -459,7 +484,7 @@ public class Smart5gService extends SystemService {
             if (!mIsRuntimeMonitoringActive) {
                 registerRuntimeMonitors();
             } else {
-                retryFailedCallStateSubscriptions();
+                ensureSubscriptionCallbacksRegistered();
             }
             reevaluate();
         } else {
@@ -467,116 +492,117 @@ public class Smart5gService extends SystemService {
         }
     }
 
-    private void addRuntimeCleanup(String label, Runnable action) {
-        mRuntimeCleanupActions.add(() -> {
-            try {
-                action.run();
-            } catch (RuntimeException e) {
-                Slog.w(TAG, "Unable to unregister " + label, e);
-            }
-        });
+    private void ensureSubscriptionCallbacksRegistered() {
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            final SubscriptionState sub = mSubscriptions.valueAt(i);
+            if (sub.callback == null) registerSubscriptionCallback(sub);
+        }
+    }
+
+    private void safeRun(String label, Runnable action) {
+        try {
+            action.run();
+        } catch (RuntimeException e) {
+            Slog.w(TAG, "Unable to " + label, e);
+        }
     }
 
     private void registerRuntimeMonitors() {
-        if (mIsRuntimeMonitoringActive) {
-            return;
-        }
+        if (mIsRuntimeMonitoringActive) return;
         dlog("Registering runtime monitors");
         mIsRuntimeMonitoringActive = true;
         mIsInteractive = mPowerManager.isInteractive();
         mIsDeviceIdleMode = mPowerManager.isDeviceIdleMode();
         mIsPowerSaveMode = mPowerManager.isPowerSaveMode();
-        mActiveDataSubId = SubscriptionManager.getDefaultDataSubscriptionId();
-        mHasActiveDataSubIdCallback = false;
-        mIsHighTraffic = true;
+        mDefaultDataSubId = SubscriptionManager.getDefaultDataSubscriptionId();
+        mActiveDataSubId = INVALID_SUBSCRIPTION_ID;
+        mIsHighTraffic = false;
+        mHighTrafficSamples = 0;
 
         final IntentFilter filter = new IntentFilter(ACTION_POWER_SAVE_MODE_CHANGED);
         filter.addAction(Intent.ACTION_SCREEN_ON);
         filter.addAction(Intent.ACTION_SCREEN_OFF);
         filter.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
         filter.addAction(ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED);
+        filter.addAction(Intent.ACTION_SHUTDOWN);
         mContext.registerReceiver(mIntentReceiver, filter, null, mHandler);
-        addRuntimeCleanup("intent receiver", () -> mContext.unregisterReceiver(mIntentReceiver));
 
-        try {
-            mConnectivityManager.registerSystemDefaultNetworkCallback(
-                    mDefaultNetworkCallback, mHandler);
-            addRuntimeCleanup("default network callback",
-                    () -> mConnectivityManager.unregisterNetworkCallback(mDefaultNetworkCallback));
-        } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to monitor default network", e);
-        }
-        try {
+        safeRun("monitor default network", () ->
+                mConnectivityManager.registerSystemDefaultNetworkCallback(
+                        mDefaultNetworkCallback, mHandler));
+        safeRun("monitor thermal status", () -> {
             mIsThermalRestricted = mPowerManager.getCurrentThermalStatus()
                     >= PowerManager.THERMAL_STATUS_SEVERE;
             mPowerManager.addThermalStatusListener(mHandlerExecutor, mThermalStatusListener);
-            addRuntimeCleanup("thermal status listener",
-                    () -> mPowerManager.removeThermalStatusListener(mThermalStatusListener));
-        } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to monitor thermal status", e);
-        }
-        try {
-            mTelephonyManager.registerTelephonyCallback(
-                    mHandlerExecutor, mActiveDataSubscriptionCallback);
-            addRuntimeCleanup("active data subscription callback",
-                    () -> mTelephonyManager.unregisterTelephonyCallback(
-                            mActiveDataSubscriptionCallback));
-        } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to monitor active data subscription", e);
-        }
+        });
+        safeRun("monitor active data subscription", () ->
+                mTelephonyManager.registerTelephonyCallback(
+                        mHandlerExecutor, mActiveDataSubCallback));
         if (mTetheringManager != null) {
-            try {
-                mTetheringManager.registerTetheringEventCallback(
-                        mHandlerExecutor, mTetheringEventCallback);
-                addRuntimeCleanup("tethering callback",
-                        () -> mTetheringManager.unregisterTetheringEventCallback(
-                                mTetheringEventCallback));
-            } catch (RuntimeException e) {
-                Slog.w(TAG, "Unable to monitor tethering", e);
-            }
+            safeRun("monitor tethering", () ->
+                    mTetheringManager.registerTetheringEventCallback(
+                            mHandlerExecutor, mTetheringCallback));
         }
         try {
             ActivityManager.getService().registerUidObserver(mUidObserver,
                     ActivityManager.UID_OBSERVER_PROCSTATE | ActivityManager.UID_OBSERVER_GONE,
                     ActivityManager.PROCESS_STATE_TOP, null);
-            addRuntimeCleanup("uid observer", () -> {
-                try {
-                    ActivityManager.getService().unregisterUidObserver(mUidObserver);
-                } catch (RemoteException e) {
-                    Slog.w(TAG, "Unable to unregister uid observer", e);
+            final List<ActivityManager.RunningAppProcessInfo> procs =
+                    ActivityManager.getService().getRunningAppProcesses();
+            if (procs != null) {
+                for (ActivityManager.RunningAppProcessInfo p : procs) {
+                    if (p.processState == ActivityManager.PROCESS_STATE_TOP && isGameUid(p.uid)) {
+                        mForegroundGameUids.add(p.uid);
+                    }
                 }
-            });
-            seedForegroundGameUids();
+                mIsGameActive = !mForegroundGameUids.isEmpty();
+            }
         } catch (RemoteException | RuntimeException e) {
             Slog.w(TAG, "Unable to monitor foreground games", e);
         }
-        final IntentFilter packageFilter = new IntentFilter();
-        packageFilter.addAction(Intent.ACTION_PACKAGE_ADDED);
-        packageFilter.addAction(Intent.ACTION_PACKAGE_CHANGED);
-        packageFilter.addAction(Intent.ACTION_PACKAGE_REMOVED);
-        packageFilter.addAction(Intent.ACTION_PACKAGE_REPLACED);
-        packageFilter.addDataScheme("package");
-        mContext.registerReceiverForAllUsers(mPackageReceiver, packageFilter, null, mHandler);
-        addRuntimeCleanup("package receiver", () -> mContext.unregisterReceiver(mPackageReceiver));
 
-        registerPerSubscriptionRuntimeMonitors();
+        final IntentFilter pkgFilter = new IntentFilter();
+        pkgFilter.addAction(Intent.ACTION_PACKAGE_ADDED);
+        pkgFilter.addAction(Intent.ACTION_PACKAGE_CHANGED);
+        pkgFilter.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        pkgFilter.addAction(Intent.ACTION_PACKAGE_REPLACED);
+        pkgFilter.addDataScheme("package");
+        mContext.registerReceiverForAllUsers(mPackageReceiver, pkgFilter, null, mHandler);
+
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            registerSubscriptionCallback(mSubscriptions.valueAt(i));
+        }
     }
 
     private void unregisterRuntimeMonitors() {
-        if (!mIsRuntimeMonitoringActive) {
-            return;
-        }
+        if (!mIsRuntimeMonitoringActive) return;
         dlog("Unregistering runtime monitors");
         mIsRuntimeMonitoringActive = false;
-        cancelPostCallGuard();
+        mHandler.removeCallbacks(mPostCallGuardRunnable);
+        mIsPostCallGuardActive = false;
         cancelAllPendingDisables();
         stopTrafficMonitoring();
         unregisterSubscriptionCallbacks();
-        mContext.getContentResolver().unregisterContentObserver(mMobileDataSettingObserver);
-        for (int i = mRuntimeCleanupActions.size() - 1; i >= 0; i--) {
-            mRuntimeCleanupActions.get(i).run();
+
+        safeRun("unregister package receiver", () -> mContext.unregisterReceiver(mPackageReceiver));
+        safeRun("unregister uid observer", () -> {
+            try {
+                ActivityManager.getService().unregisterUidObserver(mUidObserver);
+            } catch (RemoteException e) {
+                Slog.w(TAG, "Unable to unregister uid observer", e);
+            }
+        });
+        if (mTetheringManager != null) {
+            safeRun("unregister tethering callback", () ->
+                    mTetheringManager.unregisterTetheringEventCallback(mTetheringCallback));
         }
-        mRuntimeCleanupActions.clear();
+        safeRun("unregister active data sub callback", () ->
+                mTelephonyManager.unregisterTelephonyCallback(mActiveDataSubCallback));
+        safeRun("unregister thermal listener", () ->
+                mPowerManager.removeThermalStatusListener(mThermalStatusListener));
+        safeRun("unregister default network callback", () ->
+                mConnectivityManager.unregisterNetworkCallback(mDefaultNetworkCallback));
+        safeRun("unregister intent receiver", () -> mContext.unregisterReceiver(mIntentReceiver));
 
         mForegroundGameUids.clear();
         mGamePackageCache.clear();
@@ -589,179 +615,83 @@ public class Smart5gService extends SystemService {
         mDefaultLinkProperties = null;
         mDefaultNetworkState = DEFAULT_NETWORK_NONE;
         mCellularInterfaces = List.of();
-        mIsHighTraffic = true;
-        mHasActiveDataSubIdCallback = false;
+        mDefaultDataSubId = INVALID_SUBSCRIPTION_ID;
         mActiveDataSubId = INVALID_SUBSCRIPTION_ID;
-    }
-
-    private void registerPerSubscriptionRuntimeMonitors() {
-        final ContentResolver resolver = mContext.getContentResolver();
-        resolver.unregisterContentObserver(mMobileDataSettingObserver);
-        for (int i = 0; i < mSubscriptions.size(); i++) {
-            final SubscriptionState sub = mSubscriptions.valueAt(i);
-            resolver.registerContentObserver(Settings.Global.getUriFor(MOBILE_DATA + sub.subId),
-                    false, mMobileDataSettingObserver, UserHandle.USER_ALL);
-            registerSubscriptionCallback(sub);
-        }
-    }
-
-    private void handleUidStateChanged(int uid, int procState) {
-        if (!mIsRuntimeMonitoringActive) {
-            return;
-        }
-        if (procState == ActivityManager.PROCESS_STATE_TOP && isGameUid(uid)) {
-            mForegroundGameUids.add(uid);
-        } else {
-            mForegroundGameUids.remove(uid);
-        }
-        updateGameActiveState();
-    }
-
-    private void handleUidGone(int uid) {
-        if (!mIsRuntimeMonitoringActive) {
-            return;
-        }
-        mForegroundGameUids.remove(uid);
-        updateGameActiveState();
-    }
-
-    private void seedForegroundGameUids() throws RemoteException {
-        final List<ActivityManager.RunningAppProcessInfo> runningProcesses =
-                ActivityManager.getService().getRunningAppProcesses();
-        if (runningProcesses == null) {
-            return;
-        }
-        for (ActivityManager.RunningAppProcessInfo process : runningProcesses) {
-            if (process.processState == ActivityManager.PROCESS_STATE_TOP
-                    && isGameUid(process.uid)) {
-                mForegroundGameUids.add(process.uid);
-            }
-        }
-        mIsGameActive = !mForegroundGameUids.isEmpty();
+        mIsHighTraffic = false;
+        mHighTrafficSamples = 0;
     }
 
     private boolean isGameUid(int uid) {
-        final PackageManager packageManager = mContext.getPackageManager();
-        final String[] packages = packageManager.getPackagesForUid(uid);
-        if (packages == null) {
-            return false;
-        }
-        for (String packageName : packages) {
-            final Boolean cached = mGamePackageCache.get(packageName);
+        final PackageManager pm = mContext.getPackageManager();
+        final String[] packages = pm.getPackagesForUid(uid);
+        if (packages == null) return false;
+        for (String pkg : packages) {
+            final Boolean cached = mGamePackageCache.get(pkg);
             if (cached != null) {
-                if (cached) {
-                    return true;
-                }
+                if (cached) return true;
                 continue;
             }
-
-            boolean isGame = false;
             try {
-                final ApplicationInfo appInfo = packageManager.getApplicationInfoAsUser(
-                        packageName, 0, UserHandle.getUserId(uid));
-                isGame = appInfo.category == ApplicationInfo.CATEGORY_GAME
-                        || (appInfo.flags & ApplicationInfo.FLAG_IS_GAME) != 0;
-                mGamePackageCache.put(packageName, isGame);
+                final ApplicationInfo ai = pm.getApplicationInfoAsUser(
+                        pkg, 0, UserHandle.getUserId(uid));
+                final boolean isGame = ai.category == ApplicationInfo.CATEGORY_GAME
+                        || (ai.flags & ApplicationInfo.FLAG_IS_GAME) != 0;
+                mGamePackageCache.put(pkg, isGame);
+                if (isGame) return true;
             } catch (PackageManager.NameNotFoundException e) {
-                dlog("Unable to classify package " + packageName);
-            }
-            if (isGame) {
-                return true;
+                dlog("Unable to classify package " + pkg);
             }
         }
         return false;
     }
 
     private void updateGameActiveState() {
-        final boolean isGameActive = !mForegroundGameUids.isEmpty();
-        if (isGameActive == mIsGameActive) {
-            return;
-        }
-        mIsGameActive = isGameActive;
-        dlog("Foreground game active: " + mIsGameActive);
+        final boolean active = !mForegroundGameUids.isEmpty();
+        if (active == mIsGameActive) return;
+        mIsGameActive = active;
+        dlog("Foreground game active: " + active);
         reevaluate();
     }
 
     private void updateTetheringActiveState() {
         final boolean active = mHasTetheredInterfaces && mIsTetheringUpstreamCellular;
-        if (active == mIsTetheringActive) {
-            return;
-        }
+        if (active == mIsTetheringActive) return;
         mIsTetheringActive = active;
         dlog("Tethering active: " + active);
-        if (active) {
-            cancelAllPendingDisables();
-        }
+        if (active) cancelAllPendingDisables();
         reevaluate();
-    }
-
-    private void updateDefaultNetworkState(Network network, NetworkCapabilities caps) {
-        if (caps == null) {
-            return;
-        }
-        mDefaultNetwork = network;
-        final int state = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                ? DEFAULT_NETWORK_CELLULAR : DEFAULT_NETWORK_NON_CELLULAR;
-        boolean interfacesChanged = false;
-        if (state != DEFAULT_NETWORK_CELLULAR) {
-            interfacesChanged = setCellularInterfaces(List.of());
-        } else if (mDefaultLinkProperties != null) {
-            interfacesChanged = setCellularInterfaces(
-                    mDefaultLinkProperties.getAllInterfaceNames());
-        }
-        if (state == mDefaultNetworkState) {
-            if (interfacesChanged) {
-                reevaluate();
-            }
-            return;
-        }
-        mDefaultNetworkState = state;
-        dlog("Default network is "
-                + (state == DEFAULT_NETWORK_CELLULAR ? "cellular" : "non-cellular"));
-        reevaluate();
-    }
-
-    private void updateCellularInterface(Network network, LinkProperties linkProperties) {
-        if (!network.equals(mDefaultNetwork)
-                || mDefaultNetworkState != DEFAULT_NETWORK_CELLULAR) {
-            return;
-        }
-        if (setCellularInterfaces(
-                linkProperties != null ? linkProperties.getAllInterfaceNames() : List.of())) {
-            reevaluate();
-        }
     }
 
     private boolean setCellularInterfaces(List<String> interfaceNames) {
-        if (Objects.equals(interfaceNames, mCellularInterfaces)) {
-            return false;
-        }
+        if (Objects.equals(interfaceNames, mCellularInterfaces)) return false;
         mCellularInterfaces = List.copyOf(interfaceNames);
-        mIsHighTraffic = true;
-        stopTrafficMonitoring();
+        if (mCellularInterfaces.isEmpty()) {
+            stopTrafficMonitoring();
+            mIsHighTraffic = false;
+            mHighTrafficSamples = 0;
+        } else if (mIsTrafficMonitoring) {
+            mInterfaceByteBaselines.keySet().retainAll(mCellularInterfaces);
+            seedMissingInterfaceByteBaselines();
+        }
         dlog("Cellular interfaces: " + mCellularInterfaces);
         return true;
     }
 
     private boolean hasSameActiveSubscriptions(int[] newSubIds) {
-        if (newSubIds.length != mSubscriptions.size()) {
-            return false;
-        }
+        if (newSubIds.length != mSubscriptions.size()) return false;
         for (int subId : newSubIds) {
-            if (mSubscriptions.get(subId) == null) {
-                return false;
-            }
+            if (mSubscriptions.get(subId) == null) return false;
         }
         return true;
     }
 
     private void updateSubscriptions() {
-        final int[] subscriptions = mSubManager.getActiveSubscriptionIdList();
-        final int[] newSubIds = subscriptions != null ? subscriptions : new int[0];
+        final int[] raw = mSubManager.getActiveSubscriptionIdList();
+        final int[] newSubIds = raw != null ? raw : new int[0];
         if (hasSameActiveSubscriptions(newSubIds)) {
             if (mIsRuntimeMonitoringActive) {
-                retryFailedCallStateSubscriptions();
-                refreshActiveDataSubIdFromFallback();
+                ensureSubscriptionCallbacksRegistered();
+                refreshDefaultDataSubId();
             }
             return;
         }
@@ -773,435 +703,237 @@ public class Smart5gService extends SystemService {
         mSubscriptions.clear();
         final ContentResolver resolver = mContext.getContentResolver();
         resolver.unregisterContentObserver(mSmart5gSettingObserver);
-        resolver.unregisterContentObserver(mMobileDataSettingObserver);
 
         for (int subId : newSubIds) {
             final SubscriptionState oldSub = previous.get(subId);
-            final SubscriptionState sub = new SubscriptionState(subId);
+            final SubscriptionState sub = new SubscriptionState(
+                    subId, mTelephonyManager.createForSubscriptionId(subId));
+            resolver.registerContentObserver(Settings.Global.getUriFor(SMART_5G + subId), false,
+                    mSmart5gSettingObserver, UserHandle.USER_ALL);
+            sub.smart5gEnabled = readSmart5gSetting(subId);
             if (oldSub != null) {
                 sub.appliedRestriction = oldSub.appliedRestriction;
                 sub.lastDisableElapsed = oldSub.lastDisableElapsed;
+                sub.endcUnsupported = oldSub.endcUnsupported;
             }
             mSubscriptions.put(subId, sub);
-            migrateLegacySettingIfNeeded(subId);
-            resolver.registerContentObserver(Settings.Global.getUriFor(SMART_5G + subId), false,
-                    mSmart5gSettingObserver, UserHandle.USER_ALL);
         }
 
         if (shouldKeepRuntimeMonitorsActive()) {
             if (mIsRuntimeMonitoringActive) {
-                registerPerSubscriptionRuntimeMonitors();
+                mDefaultDataSubId = SubscriptionManager.getDefaultDataSubscriptionId();
+                for (int i = 0; i < mSubscriptions.size(); i++) {
+                    registerSubscriptionCallback(mSubscriptions.valueAt(i));
+                }
             } else {
                 registerRuntimeMonitors();
             }
-            refreshActiveDataSubIdFromFallback();
+            reevaluate();
         } else {
             unregisterRuntimeMonitors();
         }
     }
 
-    private void retryFailedCallStateSubscriptions() {
-        for (int i = 0; i < mSubscriptions.size(); i++) {
-            final SubscriptionState sub = mSubscriptions.valueAt(i);
-            if (sub.callStateFailed && sub.callState == CALL_STATE_UNINITIALIZED
-                    && sub.callStateRetryRunnable == null) {
-                sub.callStateRetryCount = 0;
-                registerSubscriptionCallback(sub);
-            }
-        }
-    }
-
     private void registerSubscriptionCallback(SubscriptionState sub) {
-        cancelCallStateRetry(sub);
         unregisterSubscriptionCallback(sub);
-        sub.userAllowedNetworkTypes = null;
-        try {
-            final TelephonyManager tm = mTelephonyManager.createForSubscriptionId(sub.subId);
-            final SubscriptionCallback callback = new SubscriptionCallback(sub, tm);
-            tm.registerTelephonyCallback(mHandlerExecutor, callback);
-            sub.callback = callback;
-            sub.callStateFailed = false;
-            getUserAllowedNetworkTypes(tm, sub);
-            scheduleCallStateRetry(sub);
-        } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to monitor call state for subId " + sub.subId, e);
-            scheduleCallStateRetry(sub);
-        }
-    }
-
-    private void scheduleCallStateRetry(SubscriptionState sub) {
-        cancelCallStateRetry(sub);
-        final Runnable retryRunnable = new Runnable() {
-            @Override
-            public void run() {
-                if (sub.callStateRetryRunnable != this) {
-                    return;
-                }
-                sub.callStateRetryRunnable = null;
-                if (mSubscriptions.get(sub.subId) != sub) {
-                    return;
-                }
-                if (sub.callback != null && sub.callState != CALL_STATE_UNINITIALIZED) {
-                    sub.callStateRetryCount = 0;
-                    sub.callStateFailed = false;
-                    return;
-                }
-                if (sub.callStateRetryCount < MAX_CALL_STATE_RETRIES) {
-                    sub.callStateRetryCount++;
-                    dlog("Retrying call state registration for subId " + sub.subId
-                            + " (attempt " + sub.callStateRetryCount + ")");
-                    registerSubscriptionCallback(sub);
-                } else {
-                    Slog.w(TAG, "Call state uninitialized after retries for subId " + sub.subId);
-                    sub.callStateFailed = true;
-                    reevaluate();
-                }
-            }
-        };
-        sub.callStateRetryRunnable = retryRunnable;
-        mHandler.postDelayed(retryRunnable, CALL_STATE_RETRY_DELAY_MS);
-    }
-
-    private void cancelCallStateRetry(SubscriptionState sub) {
-        if (sub.callStateRetryRunnable != null) {
-            mHandler.removeCallbacks(sub.callStateRetryRunnable);
-            sub.callStateRetryRunnable = null;
-        }
+        sub.userAllowedNetworkTypes = UNKNOWN_BITMASK;
+        safeRun("register telephony callback for subId " + sub.subId, () -> {
+            final SubscriptionCallback cb = new SubscriptionCallback(sub);
+            sub.tm.registerTelephonyCallback(mHandlerExecutor, cb);
+            sub.callback = cb;
+            safeRun("read user allowed network types for subId " + sub.subId, () ->
+                    sub.userAllowedNetworkTypes = sub.tm.getAllowedNetworkTypesForReason(
+                            ALLOWED_NETWORK_TYPES_REASON_USER));
+            reconcilePowerRestrictionIfManaged(sub);
+        });
     }
 
     private void unregisterSubscriptionCallback(SubscriptionState sub) {
-        if (sub.callback == null) {
-            return;
-        }
-        try {
-            sub.callback.mTelephonyManager.unregisterTelephonyCallback(sub.callback);
-        } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to unregister call state callback", e);
-        }
+        if (sub.callback == null) return;
+        final SubscriptionCallback cb = sub.callback;
         sub.callback = null;
+        safeRun("unregister telephony callback for subId " + sub.subId,
+                () -> sub.tm.unregisterTelephonyCallback(cb));
     }
 
     private void unregisterSubscriptionCallbacks() {
         for (int i = 0; i < mSubscriptions.size(); i++) {
             final SubscriptionState sub = mSubscriptions.valueAt(i);
-            cancelCallStateRetry(sub);
-            sub.callStateRetryCount = 0;
-            sub.callStateFailed = false;
             sub.callState = CALL_STATE_UNINITIALIZED;
             sub.radioPowerState = RADIO_POWER_UNINITIALIZED;
             sub.nrMode = NR_MODE_UNKNOWN;
-            sub.nrDualConnectivityEnabled = null;
-            sub.userAllowedNetworkTypes = null;
-            sub.dataAllowed = null;
+            sub.endcEnabled = null;
+            sub.userAllowedNetworkTypes = UNKNOWN_BITMASK;
+            sub.dataEnabled = true;
             unregisterSubscriptionCallback(sub);
         }
     }
 
-    private void handleActiveDataSubIdChanged(int callbackSubId) {
-        retryFailedCallStateSubscriptions();
-        mHasActiveDataSubIdCallback = SubscriptionManager.isValidSubscriptionId(callbackSubId);
-        setActiveDataSubId(mHasActiveDataSubIdCallback
-                ? callbackSubId : SubscriptionManager.getDefaultDataSubscriptionId());
-    }
-
-    private void refreshActiveDataSubIdFromFallback() {
-        if (!mHasActiveDataSubIdCallback) {
-            setActiveDataSubId(SubscriptionManager.getDefaultDataSubscriptionId());
-        } else {
-            reevaluate();
-        }
-    }
-
-    private void setActiveDataSubId(int activeDataSubId) {
-        if (activeDataSubId != mActiveDataSubId) {
-            dlog("Active data subId changed from " + mActiveDataSubId + " to " + activeDataSubId);
-            cancelPendingDisable(mActiveDataSubId);
-            mActiveDataSubId = activeDataSubId;
-        }
+    private void refreshDefaultDataSubId() {
+        final int newDds = SubscriptionManager.getDefaultDataSubscriptionId();
+        if (newDds == mDefaultDataSubId) return;
+        dlog("Default data subId changed from " + mDefaultDataSubId + " to " + newDds);
+        final SubscriptionState prevSub = mSubscriptions.get(mDefaultDataSubId);
+        if (prevSub != null) cancelPendingDisable(prevSub);
+        mDefaultDataSubId = newDds;
         reevaluate();
     }
 
     private int getActiveDataSubId() {
-        if (SubscriptionManager.isValidSubscriptionId(mActiveDataSubId)) {
-            return mActiveDataSubId;
-        }
-        return SubscriptionManager.getDefaultDataSubscriptionId();
+        return SubscriptionManager.isValidSubscriptionId(mActiveDataSubId)
+                ? mActiveDataSubId : mDefaultDataSubId;
     }
 
-    private void migrateLegacySettingIfNeeded(int subId) {
-        final ContentResolver resolver = mContext.getContentResolver();
-        final String key = SMART_5G + subId;
-        if (Settings.Global.getString(resolver, key) != null) {
-            return;
-        }
-        final String legacyValue = Settings.System.getStringForUser(
-                resolver, key, UserHandle.USER_SYSTEM);
-        if ("0".equals(legacyValue) || "1".equals(legacyValue)) {
-            Settings.Global.putString(resolver, key, legacyValue);
-        }
+    private void handleShutdown() {
+        mIsShuttingDown = true;
+        cancelAllPendingDisables();
+        stopTrafficMonitoring();
+        restorePowerRestrictionsForShutdown();
     }
 
-    private boolean isEnabled(int subId) {
-        final SubscriptionState sub = mSubscriptions.get(subId);
-        if (sub != null && sub.smart5gEnabled != null) {
-            return sub.smart5gEnabled;
+    private void restorePowerRestrictionsForShutdown() {
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            final SubscriptionState sub = mSubscriptions.valueAt(i);
+            if (sub.callback == null || sub.callState != TelephonyManager.CALL_STATE_IDLE) return;
         }
-        final boolean enabled =
-                Settings.Global.getInt(mContext.getContentResolver(), SMART_5G + subId, 0) == 1;
-        if (sub != null) {
-            sub.smart5gEnabled = enabled;
-        }
-        return enabled;
-    }
-
-    private boolean isDataConnectionAllowed(int subId) {
-        final SubscriptionState sub = mSubscriptions.get(subId);
-        if (sub != null && sub.dataAllowed != null) {
-            return sub.dataAllowed;
-        }
-        if (sub != null) {
-            return refreshDataConnectionAllowed(sub);
-        }
-        try {
-            return mTelephonyManager.createForSubscriptionId(subId).isDataConnectionAllowed();
-        } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to read data state for subId " + subId, e);
-            return true;
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            final SubscriptionState sub = mSubscriptions.valueAt(i);
+            if (sub.appliedRestriction == RESTRICTION_SA_POWER
+                    || sub.appliedRestriction == RESTRICTION_LEGACY_POWER) {
+                actuateAllow(sub);
+            }
         }
     }
 
-    private boolean refreshDataConnectionAllowed(SubscriptionState sub) {
-        try {
-            final boolean allowed =
-                    mTelephonyManager.createForSubscriptionId(sub.subId).isDataConnectionAllowed();
-            sub.dataAllowed = allowed;
-            return allowed;
-        } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to read data state for subId " + sub.subId, e);
-            return sub.dataAllowed != null ? sub.dataAllowed : true;
+    private void reconcilePowerRestrictionIfManaged(SubscriptionState sub) {
+        if (!sub.smart5gEnabled || sub.appliedRestriction != RESTRICTION_NONE) return;
+        if (sub.userAllowedNetworkTypes == UNKNOWN_BITMASK) {
+            safeRun("read user allowed network types for subId " + sub.subId, () ->
+                    sub.userAllowedNetworkTypes = sub.tm.getAllowedNetworkTypesForReason(
+                            ALLOWED_NETWORK_TYPES_REASON_USER));
         }
+        if (!sub.isUserNrEligible()) return;
+        safeRun("reconcile power restriction for subId " + sub.subId, () -> {
+            final long raf = sub.tm.getSupportedRadioAccessFamily();
+            if (raf == NETWORK_TYPE_BITMASK_UNKNOWN || (raf & NETWORK_TYPE_BITMASK_NR) == 0) return;
+            final long power = sub.tm.getAllowedNetworkTypesForReason(
+                    ALLOWED_NETWORK_TYPES_REASON_POWER);
+            if (power != NETWORK_TYPE_BITMASK_UNKNOWN && (power & NETWORK_TYPE_BITMASK_NR) == 0) {
+                sub.appliedRestriction = sub.endcUnsupported
+                        ? RESTRICTION_LEGACY_POWER : RESTRICTION_SA_POWER;
+                dlog("Adopted existing REASON_POWER restriction for subId " + sub.subId);
+            }
+        });
     }
 
     private void reevaluate() {
-        if (!mIsRuntimeMonitoringActive) {
-            return;
-        }
+        if (!mIsRuntimeMonitoringActive) return;
         updateTrafficMonitoring();
         updateRadioPolicy();
-        if (!shouldKeepRuntimeMonitorsActive()) {
-            unregisterRuntimeMonitors();
+        if (!shouldKeepRuntimeMonitorsActive()) unregisterRuntimeMonitors();
+    }
+
+    private FreezeReason evaluateFreezeReason() {
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            final SubscriptionState sub = mSubscriptions.valueAt(i);
+            if (sub.callback == null || sub.callState == CALL_STATE_UNINITIALIZED) {
+                return FreezeReason.CALL_UNINITIALIZED;
+            }
         }
+        if (hasActiveCellularCall()) return FreezeReason.CELLULAR_CALL;
+        if (mIsPostCallGuardActive) return FreezeReason.POST_CALL_GUARD;
+        return null;
+    }
+
+    private boolean hasActiveCellularCall() {
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            final int cs = mSubscriptions.valueAt(i).callState;
+            if (cs != CALL_STATE_UNINITIALIZED && cs != TelephonyManager.CALL_STATE_IDLE) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void updateRadioPolicy() {
-        if (hasUninitializedCallState() || mIsPostCallGuardActive) {
-            dlog("Holding radio policy for call state");
+        if (mIsShuttingDown) {
+            cancelAllPendingDisables();
+            restorePowerRestrictionsForShutdown();
+            return;
+        }
+        final FreezeReason freeze = evaluateFreezeReason();
+        if (freeze != null) {
+            dlog("Holding radio policy: " + freeze.label);
             cancelAllPendingDisables();
             return;
         }
-
-        final boolean allowPowerReasonFallback = canUsePowerReasonFallback();
         for (int i = 0; i < mSubscriptions.size(); i++) {
             final SubscriptionState sub = mSubscriptions.valueAt(i);
-            if (shouldDisable5g(sub)) {
+            final Reason reason = evaluateSubReason(sub);
+            if (!sub.smart5gEnabled && sub.appliedRestriction == RESTRICTION_NONE) {
+                cancelPendingDisable(sub);
+                continue;
+            }
+            if (reason.disable) {
                 scheduleDisable(sub);
             } else {
                 cancelPendingDisable(sub);
-                if (sub.appliedRestriction != RESTRICTION_NONE) {
-                    set5gAllowed(sub, true, allowPowerReasonFallback);
-                }
+                if (sub.appliedRestriction != RESTRICTION_NONE) actuateAllow(sub);
             }
         }
     }
 
-    private boolean shouldDisable5g(SubscriptionState sub) {
-        if (!isEnabled(sub.subId) || !hasNonNrAllowedByUser(sub)) {
-            return false;
-        }
-        if (sub.nrMode == NR_MODE_SA) {
-            return hasHardDisableReason(sub);
-        }
-        if (mIsThermalRestricted) {
-            return true;
-        }
-        if (isNonDefaultDataSub(sub.subId)) {
-            return true;
-        }
-        if (!isDataConnectionAllowed(sub.subId)) {
-            return true;
-        }
-        if (mIsTetheringActive) {
-            return false;
-        }
-        if (mIsPowerSaveMode) {
-            return true;
-        }
-        if (!mIsInteractive || mIsDeviceIdleMode) {
-            return true;
-        }
-        if (mDefaultNetworkState == DEFAULT_NETWORK_NON_CELLULAR) {
-            return true;
-        }
-        if (mDefaultNetworkState == DEFAULT_NETWORK_CELLULAR) {
-            return !mIsGameActive && !mIsHighTraffic;
-        }
-        return false;
-    }
-
-    private boolean hasHardDisableReason(SubscriptionState sub) {
-        return mIsThermalRestricted || isNonDefaultDataSub(sub.subId) || mIsPowerSaveMode;
-    }
-
-    private boolean isNonDefaultDataSub(int subId) {
-        final int defaultDataSubId = SubscriptionManager.getDefaultDataSubscriptionId();
-        return SubscriptionManager.isValidSubscriptionId(defaultDataSubId)
-                && subId != defaultDataSubId;
-    }
-
-    private boolean isServingCellEndcCapable(int subId) {
-        final SubscriptionState sub = mSubscriptions.get(subId);
-        return sub != null && sub.nrMode == NR_MODE_NSA;
-    }
-
-    private Long getUserAllowedNetworkTypes(TelephonyManager tm, SubscriptionState sub) {
-        if (sub != null && sub.userAllowedNetworkTypes != null) {
-            return sub.userAllowedNetworkTypes;
-        }
-        try {
-            final long types = tm.getAllowedNetworkTypesForReason(ALLOWED_NETWORK_TYPES_REASON_USER);
-            if (sub != null) {
-                sub.userAllowedNetworkTypes = types;
-            }
-            return types;
-        } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to read user allowed network types for subId "
-                    + (sub != null ? sub.subId : INVALID_SUBSCRIPTION_ID), e);
-            return null;
-        }
-    }
-
-    private boolean isNrAllowedByUser(int subId) {
-        final SubscriptionState sub = mSubscriptions.get(subId);
-        if (sub != null && sub.userAllowedNetworkTypes != null) {
-            return (sub.userAllowedNetworkTypes & TelephonyManager.NETWORK_TYPE_BITMASK_NR) != 0;
-        }
-        try {
-            final TelephonyManager tm = mTelephonyManager.createForSubscriptionId(subId);
-            final Long types = getUserAllowedNetworkTypes(tm, sub);
-            return types != null && (types & TelephonyManager.NETWORK_TYPE_BITMASK_NR) != 0;
-        } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to read user allowed network types for subId " + subId, e);
-            return false;
-        }
-    }
-
-    private boolean hasNonNrAllowedByUser(SubscriptionState sub) {
-        if (sub.userAllowedNetworkTypes != null) {
-            return (sub.userAllowedNetworkTypes & ~TelephonyManager.NETWORK_TYPE_BITMASK_NR) != 0;
-        }
-        try {
-            final TelephonyManager tm = mTelephonyManager.createForSubscriptionId(sub.subId);
-            return hasNonNrAllowedByUser(tm, sub);
-        } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to read user allowed network types for subId " + sub.subId, e);
-            return false;
-        }
-    }
-
-    private boolean hasNonNrAllowedByUser(TelephonyManager tm, SubscriptionState sub) {
-        final Long types = getUserAllowedNetworkTypes(tm, sub);
-        return types != null && (types & ~TelephonyManager.NETWORK_TYPE_BITMASK_NR) != 0;
-    }
-
-    private boolean hasUninitializedCallState() {
-        for (int i = 0; i < mSubscriptions.size(); i++) {
-            final SubscriptionState sub = mSubscriptions.valueAt(i);
-            if (sub.callStateFailed) {
-                continue;
-            }
-            if (sub.callback == null || sub.callState == CALL_STATE_UNINITIALIZED) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean canUsePowerReasonFallback() {
-        if (hasActiveCall()) {
-            return false;
-        }
-        for (int i = 0; i < mSubscriptions.size(); i++) {
-            if (mSubscriptions.valueAt(i).callStateFailed) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private boolean hasActiveCall() {
-        for (int i = 0; i < mSubscriptions.size(); i++) {
-            final SubscriptionState sub = mSubscriptions.valueAt(i);
-            if (sub.callState != CALL_STATE_UNINITIALIZED
-                    && sub.callState != TelephonyManager.CALL_STATE_IDLE) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private void startPostCallGuard() {
-        mHandler.removeCallbacks(mPostCallGuardRunnable);
-        mIsPostCallGuardActive = true;
-        cancelAllPendingDisables();
-        mHandler.postDelayed(mPostCallGuardRunnable, POST_CALL_GUARD_MS);
-        dlog("Post-call guard started");
-    }
-
-    private void cancelPostCallGuard() {
-        mHandler.removeCallbacks(mPostCallGuardRunnable);
-        mIsPostCallGuardActive = false;
+    private Reason evaluateSubReason(SubscriptionState sub) {
+        final Reason r;
+        if (!sub.smart5gEnabled) r = Reason.ALLOW_DISABLED;
+        else if (!sub.isUserNrEligible()) r = Reason.ALLOW_USER_MODE;
+        else if (mIsThermalRestricted) r = Reason.DISABLE_THERMAL;
+        else if (SubscriptionManager.isValidSubscriptionId(mDefaultDataSubId)
+                && sub.subId != mDefaultDataSubId) r = Reason.DISABLE_NON_DDS;
+        else if (!sub.dataEnabled) r = Reason.DISABLE_DATA_OFF;
+        else if (mIsTetheringActive) r = Reason.ALLOW_TETHERING;
+        else if (mIsPowerSaveMode) r = Reason.DISABLE_BATTERY_SAVER;
+        else if (!mIsInteractive) r = Reason.DISABLE_SCREEN_OFF;
+        else if (mIsDeviceIdleMode) r = Reason.DISABLE_DOZE;
+        else if (mDefaultNetworkState == DEFAULT_NETWORK_NON_CELLULAR) {
+            r = Reason.DISABLE_NON_CELLULAR;
+        } else if (sub.useSaPolicy()) r = Reason.ALLOW_SA_ACTIVE;
+        else if (mDefaultNetworkState != DEFAULT_NETWORK_CELLULAR) r = Reason.ALLOW_NO_DEFAULT_NET;
+        else if (mIsGameActive) r = Reason.ALLOW_GAME;
+        else if (mIsHighTraffic) r = Reason.ALLOW_HIGH_TRAFFIC;
+        else if (sub.nrMode == NR_MODE_NSA
+                || sub.appliedRestriction == RESTRICTION_ENDC
+                || sub.appliedRestriction == RESTRICTION_LEGACY_POWER) {
+            r = Reason.DISABLE_LOW_TRAFFIC;
+        } else r = Reason.ALLOW_NOT_NR;
+        sub.lastReason = r;
+        return r;
     }
 
     private boolean isAlreadyRestricted(SubscriptionState sub) {
-        if (sub.nrMode == NR_MODE_SA) {
-            return sub.appliedRestriction == RESTRICTION_POWER;
-        }
-        if (sub.appliedRestriction == RESTRICTION_POWER) {
-            if (hasHardDisableReason(sub) || !canUsePowerReasonFallback()) {
-                return true;
-            }
-            return sub.nrDualConnectivityEnabled == null;
-        }
-        return sub.appliedRestriction == RESTRICTION_ENDC
-                && Boolean.FALSE.equals(sub.nrDualConnectivityEnabled);
+        if (sub.useSaPolicy()) return sub.appliedRestriction == RESTRICTION_SA_POWER;
+        return (sub.appliedRestriction == RESTRICTION_ENDC && Boolean.FALSE.equals(sub.endcEnabled))
+                || sub.appliedRestriction == RESTRICTION_LEGACY_POWER;
     }
 
     private void scheduleDisable(SubscriptionState sub) {
-        if (sub.pendingDisableAlarm != null || isAlreadyRestricted(sub)) {
-            return;
-        }
+        if (sub.pendingDisableAlarm != null || isAlreadyRestricted(sub)) return;
         final long now = SystemClock.elapsedRealtime();
         long delayMs = DISABLE_DELAY_MS;
         if (sub.lastDisableElapsed >= 0) {
-            final long elapsedSinceLastDisable = now - sub.lastDisableElapsed;
-            if (elapsedSinceLastDisable < DISABLE_COOLDOWN_MS) {
-                delayMs = Math.max(delayMs, DISABLE_COOLDOWN_MS - elapsedSinceLastDisable);
-            }
+            delayMs = Math.max(delayMs, DISABLE_COOLDOWN_MS - (now - sub.lastDisableElapsed));
         }
         final AlarmManager.OnAlarmListener listener = new AlarmManager.OnAlarmListener() {
             @Override
             public void onAlarm() {
-                if (sub.pendingDisableAlarm != this) {
-                    return;
-                }
+                if (sub.pendingDisableAlarm != this) return;
                 sub.pendingDisableAlarm = null;
-                if (mSubscriptions.get(sub.subId) != sub) {
+                if (mSubscriptions.get(sub.subId) != sub) return;
+                if (mIsShuttingDown || evaluateFreezeReason() != null) {
+                    cancelAllPendingDisables();
                     return;
                 }
-                if (!hasUninitializedCallState() && !mIsPostCallGuardActive
-                        && shouldDisable5g(sub)) {
-                    set5gAllowed(sub, false, canUsePowerReasonFallback());
-                }
+                if (evaluateSubReason(sub).disable) actuateRestrict(sub);
             }
         };
         sub.pendingDisableAlarm = listener;
@@ -1214,24 +946,11 @@ public class Smart5gService extends SystemService {
         dlog("Scheduled 5G disable for subId " + sub.subId + " in " + delayMs + "ms");
     }
 
-    private void cancelPendingDisable(int subId) {
-        if (!SubscriptionManager.isValidSubscriptionId(subId)) {
-            return;
-        }
-        final SubscriptionState sub = mSubscriptions.get(subId);
-        if (sub != null) {
-            cancelPendingDisable(sub);
-        }
-    }
-
     private void cancelPendingDisable(SubscriptionState sub) {
-        if (sub.pendingDisableAlarm != null) {
-            if (mAlarmManager != null) {
-                mAlarmManager.cancel(sub.pendingDisableAlarm);
-            }
-            sub.pendingDisableAlarm = null;
-            dlog("Cancelled 5G disable for subId " + sub.subId);
-        }
+        if (sub.pendingDisableAlarm == null) return;
+        if (mAlarmManager != null) mAlarmManager.cancel(sub.pendingDisableAlarm);
+        sub.pendingDisableAlarm = null;
+        dlog("Cancelled 5G disable for subId " + sub.subId);
     }
 
     private void cancelAllPendingDisables() {
@@ -1240,146 +959,117 @@ public class Smart5gService extends SystemService {
         }
     }
 
-    private void set5gAllowed(
-            SubscriptionState sub, boolean allowed, boolean allowPowerReasonFallback) {
+    private void actuateRestrict(SubscriptionState sub) {
         try {
-            final TelephonyManager tm = mTelephonyManager.createForSubscriptionId(sub.subId);
-            final long supportedRaf = tm.getSupportedRadioAccessFamily();
-            if (supportedRaf == TelephonyManager.NETWORK_TYPE_BITMASK_UNKNOWN) {
-                return;
-            }
-            if ((supportedRaf & TelephonyManager.NETWORK_TYPE_BITMASK_NR) == 0) {
-                if (sub.appliedRestriction == RESTRICTION_ENDC) {
-                    sub.appliedRestriction = RESTRICTION_NONE;
-                } else if (sub.appliedRestriction == RESTRICTION_POWER
-                        && allowPowerReasonFallback) {
-                    set5gAllowedForPowerReason(tm, sub.subId, true);
-                    sub.appliedRestriction = RESTRICTION_NONE;
+            final long raf = sub.tm.getSupportedRadioAccessFamily();
+            if (raf == NETWORK_TYPE_BITMASK_UNKNOWN) return;
+            if ((raf & NETWORK_TYPE_BITMASK_NR) == 0) {
+                if ((sub.appliedRestriction == RESTRICTION_SA_POWER
+                        || sub.appliedRestriction == RESTRICTION_LEGACY_POWER)
+                        && !set5gAllowedForPowerReason(sub, true)) {
+                    return;
                 }
+                sub.appliedRestriction = RESTRICTION_NONE;
                 return;
             }
-            if (allowed) {
-                if (sub.appliedRestriction == RESTRICTION_POWER) {
-                    if (allowPowerReasonFallback) {
-                        set5gAllowedForPowerReason(tm, sub.subId, true);
-                        sub.appliedRestriction = RESTRICTION_NONE;
-                    }
+            if (sub.useSaPolicy()) {
+                if (sub.appliedRestriction == RESTRICTION_LEGACY_POWER) {
+                    sub.appliedRestriction = RESTRICTION_SA_POWER;
                     return;
                 }
                 if (sub.appliedRestriction == RESTRICTION_ENDC) {
-                    final int endcResult = setNrDualConnectivityState(tm, sub, true);
-                    if (endcResult == ENDC_RESULT_SUCCESS
-                            || endcResult == ENDC_RESULT_UNCHANGED
-                            || endcResult == ENDC_RESULT_UNSUPPORTED) {
-                        sub.appliedRestriction = RESTRICTION_NONE;
-                    }
-                }
-                return;
-            }
-            if (sub.nrMode == NR_MODE_SA) {
-                if (sub.appliedRestriction == RESTRICTION_ENDC) {
-                    if (setNrDualConnectivityState(tm, sub, true) == ENDC_RESULT_TRANSIENT_ERROR) {
-                        return;
-                    }
+                    if (setNrDualConnectivityState(sub, true) == ENDC_TRANSIENT_ERROR) return;
                     sub.appliedRestriction = RESTRICTION_NONE;
                 }
-                if (sub.appliedRestriction != RESTRICTION_POWER && allowPowerReasonFallback
-                        && hasNonNrAllowedByUser(tm, sub)
-                        && set5gAllowedForPowerReason(tm, sub.subId, false)) {
-                    sub.appliedRestriction = RESTRICTION_POWER;
+                if (sub.appliedRestriction != RESTRICTION_SA_POWER
+                        && set5gAllowedForPowerReason(sub, false)) {
+                    sub.appliedRestriction = RESTRICTION_SA_POWER;
                     sub.lastDisableElapsed = SystemClock.elapsedRealtime();
                 }
                 return;
             }
-            if (sub.appliedRestriction == RESTRICTION_POWER) {
-                if (hasHardDisableReason(sub) || !allowPowerReasonFallback) {
+            if (!sub.endcUnsupported) {
+                final int result = setNrDualConnectivityState(sub, false);
+                if (result == ENDC_SUCCESS) {
+                    sub.appliedRestriction = RESTRICTION_ENDC;
+                    sub.lastDisableElapsed = SystemClock.elapsedRealtime();
                     return;
                 }
-                set5gAllowedForPowerReason(tm, sub.subId, true);
-                sub.appliedRestriction = RESTRICTION_NONE;
-            }
-            final int endcResult = setNrDualConnectivityState(tm, sub, false);
-            if (endcResult == ENDC_RESULT_SUCCESS) {
-                sub.appliedRestriction = RESTRICTION_ENDC;
-                sub.lastDisableElapsed = SystemClock.elapsedRealtime();
-                return;
-            }
-            if (endcResult == ENDC_RESULT_UNCHANGED || endcResult == ENDC_RESULT_TRANSIENT_ERROR) {
-                return;
+                if (result == ENDC_UNCHANGED) {
+                    sub.appliedRestriction = RESTRICTION_ENDC;
+                    return;
+                }
+                if (result == ENDC_TRANSIENT_ERROR) return;
+                sub.endcUnsupported = true;
             }
             if (sub.appliedRestriction == RESTRICTION_ENDC) {
                 sub.appliedRestriction = RESTRICTION_NONE;
             }
-            if (allowPowerReasonFallback && hasNonNrAllowedByUser(tm, sub)
-                    && set5gAllowedForPowerReason(tm, sub.subId, false)) {
-                sub.appliedRestriction = RESTRICTION_POWER;
+            if (sub.appliedRestriction != RESTRICTION_LEGACY_POWER
+                    && set5gAllowedForPowerReason(sub, false)) {
+                sub.appliedRestriction = RESTRICTION_LEGACY_POWER;
                 sub.lastDisableElapsed = SystemClock.elapsedRealtime();
             }
         } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to update 5G policy for subId " + sub.subId, e);
+            Slog.w(TAG, "Unable to restrict 5G for subId " + sub.subId, e);
         }
     }
 
-    private int setNrDualConnectivityState(
-            TelephonyManager tm, SubscriptionState sub, boolean allowed) {
-        if (sub.nrDualConnectivityEnabled != null && sub.nrDualConnectivityEnabled == allowed) {
-            return ENDC_RESULT_UNCHANGED;
-        }
+    private void actuateAllow(SubscriptionState sub) {
         try {
-            final int state = allowed
+            if (sub.appliedRestriction == RESTRICTION_SA_POWER
+                    || sub.appliedRestriction == RESTRICTION_LEGACY_POWER) {
+                if (set5gAllowedForPowerReason(sub, true)) {
+                    sub.appliedRestriction = RESTRICTION_NONE;
+                }
+                return;
+            }
+            if (sub.appliedRestriction == RESTRICTION_ENDC) {
+                final int result = setNrDualConnectivityState(sub, true);
+                if (result == ENDC_SUCCESS || result == ENDC_UNCHANGED
+                        || result == ENDC_UNSUPPORTED) {
+                    sub.appliedRestriction = RESTRICTION_NONE;
+                }
+            }
+        } catch (RuntimeException e) {
+            Slog.w(TAG, "Unable to restore 5G for subId " + sub.subId, e);
+        }
+    }
+
+    private int setNrDualConnectivityState(SubscriptionState sub, boolean allowed) {
+        if (sub.endcEnabled != null && sub.endcEnabled == allowed) return ENDC_UNCHANGED;
+        try {
+            final int result = sub.tm.setNrDualConnectivityState(allowed
                     ? TelephonyManager.NR_DUAL_CONNECTIVITY_ENABLE
-                    : TelephonyManager.NR_DUAL_CONNECTIVITY_DISABLE;
-            final int result = tm.setNrDualConnectivityState(state);
+                    : TelephonyManager.NR_DUAL_CONNECTIVITY_DISABLE);
             if (result == TelephonyManager.ENABLE_NR_DUAL_CONNECTIVITY_SUCCESS) {
-                sub.nrDualConnectivityEnabled = allowed;
-                dlog((allowed ? "Enabled" : "Disabled")
-                        + " NR dual connectivity for subId " + sub.subId);
-                return ENDC_RESULT_SUCCESS;
+                sub.endcEnabled = allowed;
+                dlog((allowed ? "Enabled" : "Disabled") + " EN-DC for subId " + sub.subId);
+                return ENDC_SUCCESS;
             }
-            Slog.w(TAG, "Unable to update NR dual connectivity for subId " + sub.subId
-                    + ", result=" + result);
-            sub.nrDualConnectivityEnabled = null;
-            if (result == TelephonyManager.ENABLE_NR_DUAL_CONNECTIVITY_NOT_SUPPORTED) {
-                return ENDC_RESULT_UNSUPPORTED;
-            }
-            return ENDC_RESULT_TRANSIENT_ERROR;
+            Slog.w(TAG, "Unable to update EN-DC for subId " + sub.subId + ", result=" + result);
+            sub.endcEnabled = null;
+            return result == TelephonyManager.ENABLE_NR_DUAL_CONNECTIVITY_NOT_SUPPORTED
+                    ? ENDC_UNSUPPORTED : ENDC_TRANSIENT_ERROR;
         } catch (UnsupportedOperationException e) {
-            Slog.w(TAG, "NR dual connectivity unsupported for subId " + sub.subId, e);
-            sub.nrDualConnectivityEnabled = null;
-            return ENDC_RESULT_UNSUPPORTED;
+            Slog.w(TAG, "EN-DC unsupported for subId " + sub.subId, e);
+            sub.endcEnabled = null;
+            return ENDC_UNSUPPORTED;
         } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to update NR dual connectivity for subId " + sub.subId, e);
-            sub.nrDualConnectivityEnabled = null;
-            return ENDC_RESULT_TRANSIENT_ERROR;
+            Slog.w(TAG, "Unable to update EN-DC for subId " + sub.subId, e);
+            sub.endcEnabled = null;
+            return ENDC_TRANSIENT_ERROR;
         }
     }
 
-    private void reconcileNrDualConnectivityState(TelephonyManager tm, SubscriptionState sub) {
-        try {
-            if (tm.isRadioInterfaceCapabilitySupported(
-                    TelephonyManager.CAPABILITY_NR_DUAL_CONNECTIVITY_CONFIGURATION_AVAILABLE)) {
-                sub.nrDualConnectivityEnabled = tm.isNrDualConnectivityEnabled();
-            } else {
-                sub.nrDualConnectivityEnabled = null;
-            }
-        } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to query NR dual connectivity for subId " + sub.subId, e);
-            sub.nrDualConnectivityEnabled = null;
-        }
-    }
-
-    private boolean set5gAllowedForPowerReason(
-            TelephonyManager tm, int subId, boolean allowed) {
-        final long currentTypes = tm.getAllowedNetworkTypesForReason(
-                ALLOWED_NETWORK_TYPES_REASON_POWER);
-        final long updatedTypes = allowed
-                ? currentTypes | TelephonyManager.NETWORK_TYPE_BITMASK_NR
-                : currentTypes & ~TelephonyManager.NETWORK_TYPE_BITMASK_NR;
-        if (updatedTypes == currentTypes) {
-            return false;
-        }
-        tm.setAllowedNetworkTypesForReason(ALLOWED_NETWORK_TYPES_REASON_POWER, updatedTypes);
-        dlog((allowed ? "Enabled" : "Disabled") + " 5G for subId " + subId);
+    private boolean set5gAllowedForPowerReason(SubscriptionState sub, boolean allowed) {
+        final long cur = sub.tm.getAllowedNetworkTypesForReason(ALLOWED_NETWORK_TYPES_REASON_POWER);
+        if (cur == NETWORK_TYPE_BITMASK_UNKNOWN) return false;
+        final long next = allowed ? cur | NETWORK_TYPE_BITMASK_NR : cur & ~NETWORK_TYPE_BITMASK_NR;
+        if (!allowed && next == NETWORK_TYPE_BITMASK_UNKNOWN) return false;
+        if (next == cur) return allowed;
+        sub.tm.setAllowedNetworkTypesForReason(ALLOWED_NETWORK_TYPES_REASON_POWER, next);
+        dlog((allowed ? "Enabled" : "Disabled") + " 5G via REASON_POWER for subId " + sub.subId);
         return true;
     }
 
@@ -1387,9 +1077,8 @@ public class Smart5gService extends SystemService {
         if (shouldMonitorTraffic()) {
             if (!mIsTrafficMonitoring) {
                 mIsTrafficMonitoring = true;
-                mIsHighTraffic = true;
                 mInterfaceByteBaselines.clear();
-                seedInterfaceByteBaselines();
+                seedMissingInterfaceByteBaselines();
                 mLastTrafficSampleElapsed = SystemClock.elapsedRealtime();
                 mHandler.postDelayed(mTrafficPollRunnable, TRAFFIC_POLL_INTERVAL_MS);
             }
@@ -1398,77 +1087,91 @@ public class Smart5gService extends SystemService {
         }
     }
 
-    private void seedInterfaceByteBaselines() {
-        for (String interfaceName : mCellularInterfaces) {
+    private void seedMissingInterfaceByteBaselines() {
+        for (String iface : mCellularInterfaces) {
+            if (mInterfaceByteBaselines.containsKey(iface)) continue;
             try {
-                final long rxBytes = TrafficStats.getRxBytes(interfaceName);
-                final long txBytes = TrafficStats.getTxBytes(interfaceName);
-                if (rxBytes >= 0 && txBytes >= 0) {
-                    mInterfaceByteBaselines.put(interfaceName, rxBytes + txBytes);
-                }
+                final long rx = TrafficStats.getRxBytes(iface);
+                final long tx = TrafficStats.getTxBytes(iface);
+                if (rx >= 0 && tx >= 0) mInterfaceByteBaselines.put(iface, rx + tx);
             } catch (RuntimeException e) {
-                Slog.w(TAG, "Unable to read traffic stats for " + interfaceName, e);
+                Slog.w(TAG, "Unable to read traffic stats for " + iface, e);
             }
         }
     }
 
     private boolean shouldMonitorTraffic() {
-        final int subId = getActiveDataSubId();
-        return SubscriptionManager.isValidSubscriptionId(subId)
-                && isEnabled(subId)
-                && isDataConnectionAllowed(subId)
-                && isServingCellEndcCapable(subId)
-                && isNrAllowedByUser(subId)
-                && !mIsPowerSaveMode
-                && !mIsThermalRestricted
-                && !mIsGameActive
-                && !mIsTetheringActive
-                && mDefaultNetworkState == DEFAULT_NETWORK_CELLULAR
-                && !mCellularInterfaces.isEmpty()
-                && mIsInteractive
-                && !mIsDeviceIdleMode;
+        if (mIsShuttingDown || evaluateFreezeReason() != null || !mIsInteractive
+                || mIsDeviceIdleMode || mIsPowerSaveMode || mIsThermalRestricted || mIsGameActive
+                || mIsTetheringActive || mDefaultNetworkState != DEFAULT_NETWORK_CELLULAR
+                || mCellularInterfaces.isEmpty()) {
+            return false;
+        }
+        final SubscriptionState sub = mSubscriptions.get(getActiveDataSubId());
+        return sub != null && sub.smart5gEnabled && sub.dataEnabled && sub.isUserNrEligible()
+                && !sub.useSaPolicy()
+                && (sub.nrMode == NR_MODE_NSA
+                        || sub.appliedRestriction == RESTRICTION_ENDC
+                        || sub.appliedRestriction == RESTRICTION_LEGACY_POWER);
     }
 
     private void stopTrafficMonitoring() {
-        if (!mIsTrafficMonitoring) {
-            return;
-        }
+        if (!mIsTrafficMonitoring) return;
         mIsTrafficMonitoring = false;
         mHandler.removeCallbacks(mTrafficPollRunnable);
         mInterfaceByteBaselines.clear();
         mLastTrafficSampleElapsed = 0;
+        mIsHighTraffic = false;
+        mHighTrafficSamples = 0;
     }
 
-    private final class ActiveDataSubscriptionCallback extends TelephonyCallback implements
+    private final class ActiveDataSubCallback extends TelephonyCallback implements
             TelephonyCallback.ActiveDataSubscriptionIdListener {
         @Override
         public void onActiveDataSubscriptionIdChanged(int subId) {
-            if (!mIsRuntimeMonitoringActive) {
-                return;
+            if (!mIsRuntimeMonitoringActive) return;
+            final int prev = getActiveDataSubId();
+            mActiveDataSubId = subId;
+            final int cur = getActiveDataSubId();
+            if (cur != prev) {
+                dlog("Active data subId changed from " + prev + " to " + cur);
+                final SubscriptionState prevSub = mSubscriptions.get(prev);
+                if (prevSub != null) cancelPendingDisable(prevSub);
+                reevaluate();
             }
-            handleActiveDataSubIdChanged(subId);
         }
     }
 
     private static final class SubscriptionState {
         final int subId;
-        AlarmManager.OnAlarmListener pendingDisableAlarm;
-        long lastDisableElapsed = -1;
-        Boolean nrDualConnectivityEnabled;
-        Long userAllowedNetworkTypes;
-        Boolean smart5gEnabled;
-        Boolean dataAllowed;
-        SubscriptionCallback callback;
-        Runnable callStateRetryRunnable;
-        int callStateRetryCount;
-        boolean callStateFailed;
+        final TelephonyManager tm;
+        boolean smart5gEnabled;
+        boolean dataEnabled = true;
+        long userAllowedNetworkTypes = UNKNOWN_BITMASK;
+        Boolean endcEnabled;
+        boolean endcUnsupported;
         int callState = CALL_STATE_UNINITIALIZED;
         int radioPowerState = RADIO_POWER_UNINITIALIZED;
         int nrMode = NR_MODE_UNKNOWN;
         int appliedRestriction = RESTRICTION_NONE;
+        Reason lastReason;
+        SubscriptionCallback callback;
+        AlarmManager.OnAlarmListener pendingDisableAlarm;
+        long lastDisableElapsed = -1;
 
-        SubscriptionState(int subId) {
+        SubscriptionState(int subId, TelephonyManager tm) {
             this.subId = subId;
+            this.tm = tm;
+        }
+
+        boolean isUserNrEligible() {
+            return userAllowedNetworkTypes != UNKNOWN_BITMASK
+                    && (userAllowedNetworkTypes & NETWORK_TYPE_BITMASK_NR) != 0
+                    && (userAllowedNetworkTypes & ~NETWORK_TYPE_BITMASK_NR) != 0;
+        }
+
+        boolean useSaPolicy() {
+            return nrMode == NR_MODE_SA || appliedRestriction == RESTRICTION_SA_POWER;
         }
     }
 
@@ -1478,55 +1181,42 @@ public class Smart5gService extends SystemService {
             TelephonyCallback.AllowedNetworkTypesListener,
             TelephonyCallback.RadioPowerStateListener {
         private final SubscriptionState mSub;
-        private final TelephonyManager mTelephonyManager;
 
-        SubscriptionCallback(SubscriptionState sub, TelephonyManager telephonyManager) {
-            mSub = sub;
-            mTelephonyManager = telephonyManager;
-        }
+        SubscriptionCallback(SubscriptionState sub) { mSub = sub; }
 
         @Override
         public void onCallStateChanged(int state) {
-            if (mSub.callback != this) {
-                return;
-            }
-            cancelCallStateRetry(mSub);
-            mSub.callStateRetryCount = 0;
-            mSub.callStateFailed = false;
-            if (state == mSub.callState) {
-                return;
-            }
-            final boolean wasActiveCall = hasActiveCall();
+            if (mSub.callback != this || state == mSub.callState) return;
+            final boolean wasActive = hasActiveCellularCall();
             mSub.callState = state;
             dlog("Call state changed for subId " + mSub.subId + ": " + state);
-            final boolean isActiveCall = hasActiveCall();
-            if (wasActiveCall && !isActiveCall) {
-                startPostCallGuard();
-            } else if (isActiveCall) {
-                cancelPostCallGuard();
+            final boolean isActive = hasActiveCellularCall();
+            if (wasActive && !isActive) {
+                mHandler.removeCallbacks(mPostCallGuardRunnable);
+                mIsPostCallGuardActive = true;
+                cancelAllPendingDisables();
+                mHandler.postDelayed(mPostCallGuardRunnable, POST_CALL_GUARD_MS);
+                dlog("Post-call guard started");
+            } else if (isActive) {
+                mHandler.removeCallbacks(mPostCallGuardRunnable);
+                mIsPostCallGuardActive = false;
             }
             reevaluate();
         }
 
         @Override
         public void onDataEnabledChanged(boolean enabled, int reason) {
-            if (mSub.callback != this) {
-                return;
-            }
+            if (mSub.callback != this || enabled == mSub.dataEnabled) return;
+            mSub.dataEnabled = enabled;
             dlog("Data enabled changed for subId " + mSub.subId + ": " + enabled);
-            refreshDataConnectionAllowed(mSub);
             reevaluate();
         }
 
         @Override
-        public void onServiceStateChanged(ServiceState serviceState) {
-            if (mSub.callback != this) {
-                return;
-            }
-            final int nrMode = resolveNrMode(serviceState);
-            if (nrMode == mSub.nrMode) {
-                return;
-            }
+        public void onServiceStateChanged(ServiceState ss) {
+            if (mSub.callback != this) return;
+            final int nrMode = resolveNrMode(ss);
+            if (nrMode == mSub.nrMode) return;
             mSub.nrMode = nrMode;
             dlog("NR mode changed for subId " + mSub.subId + ": " + nrMode);
             reevaluate();
@@ -1534,11 +1224,8 @@ public class Smart5gService extends SystemService {
 
         @Override
         public void onAllowedNetworkTypesChanged(int reason, long allowedNetworkType) {
-            if (mSub.callback != this || reason != ALLOWED_NETWORK_TYPES_REASON_USER) {
-                return;
-            }
-            if (mSub.userAllowedNetworkTypes != null
-                    && mSub.userAllowedNetworkTypes == allowedNetworkType) {
+            if (mSub.callback != this || reason != ALLOWED_NETWORK_TYPES_REASON_USER
+                    || mSub.userAllowedNetworkTypes == allowedNetworkType) {
                 return;
             }
             mSub.userAllowedNetworkTypes = allowedNetworkType;
@@ -1549,37 +1236,32 @@ public class Smart5gService extends SystemService {
 
         @Override
         public void onRadioPowerStateChanged(int state) {
-            if (mSub.callback != this || state == mSub.radioPowerState) {
-                return;
-            }
+            if (mSub.callback != this || state == mSub.radioPowerState) return;
             mSub.radioPowerState = state;
             dlog("Radio power state changed for subId " + mSub.subId + ": " + state);
             if (state != TelephonyManager.RADIO_POWER_ON) {
-                mSub.nrDualConnectivityEnabled = null;
+                mSub.endcEnabled = null;
                 return;
             }
-            reconcileNrDualConnectivityState(mTelephonyManager, mSub);
+            mSub.endcEnabled = null;
+            safeRun("query EN-DC for subId " + mSub.subId, () -> mSub.endcEnabled =
+                    mSub.tm.isRadioInterfaceCapabilitySupported(
+                            TelephonyManager.CAPABILITY_NR_DUAL_CONNECTIVITY_CONFIGURATION_AVAILABLE)
+                            ? mSub.tm.isNrDualConnectivityEnabled() : null);
+            reconcilePowerRestrictionIfManaged(mSub);
             reevaluate();
         }
     }
 
-    private static int resolveNrMode(ServiceState serviceState) {
-        if (serviceState == null) {
-            return NR_MODE_UNKNOWN;
-        }
-        final NetworkRegistrationInfo regInfo = serviceState.getNetworkRegistrationInfo(
+    private static int resolveNrMode(ServiceState ss) {
+        if (ss == null) return NR_MODE_UNKNOWN;
+        final NetworkRegistrationInfo reg = ss.getNetworkRegistrationInfo(
                 NetworkRegistrationInfo.DOMAIN_PS, AccessNetworkConstants.TRANSPORT_TYPE_WWAN);
-        if (regInfo == null || !regInfo.isRegistered()) {
-            return NR_MODE_NONE;
-        }
-        if (regInfo.getAccessNetworkTechnology() == TelephonyManager.NETWORK_TYPE_NR) {
-            return NR_MODE_SA;
-        }
-        final DataSpecificRegistrationInfo dsri = regInfo.getDataSpecificInfo();
+        if (reg == null || !reg.isRegistered()) return NR_MODE_NONE;
+        if (reg.getAccessNetworkTechnology() == TelephonyManager.NETWORK_TYPE_NR) return NR_MODE_SA;
+        final DataSpecificRegistrationInfo dsri = reg.getDataSpecificInfo();
         return (dsri != null && dsri.isEnDcAvailable) ? NR_MODE_NSA : NR_MODE_NONE;
     }
 
-    private static void dlog(String msg) {
-        if (DEBUG) Slog.d(TAG, msg);
-    }
+    private static void dlog(String msg) { if (DEBUG) Slog.d(TAG, msg); }
 }

@@ -60,6 +60,7 @@ import android.telephony.TelephonyManager;
 import android.util.Slog;
 import android.util.SparseArray;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -110,6 +111,7 @@ public class Smart5gService extends SystemService {
     private final Handler mHandler;
     private final Executor mHandlerExecutor;
     private final SparseArray<SubscriptionState> mSubscriptions = new SparseArray<>();
+    private final List<Runnable> mRuntimeCleanupActions = new ArrayList<>();
     private final Map<String, Long> mInterfaceByteBaselines = new HashMap<>();
     private final Map<String, Boolean> mGamePackageCache = new HashMap<>();
     private final Set<Integer> mForegroundGameUids = new HashSet<>();
@@ -131,6 +133,7 @@ public class Smart5gService extends SystemService {
     private boolean mIsGameActive;
     private boolean mIsHighTraffic = true;
     private boolean mIsTrafficMonitoring;
+    private boolean mIsRuntimeMonitoringActive;
     private int mDefaultNetworkState = DEFAULT_NETWORK_NONE;
     private int mActiveDataSubId = INVALID_SUBSCRIPTION_ID;
     private boolean mHasActiveDataSubIdCallback;
@@ -142,11 +145,17 @@ public class Smart5gService extends SystemService {
 
     private final Runnable mPostCallGuardRunnable = () -> {
         mIsPostCallGuardActive = false;
+        if (!mIsRuntimeMonitoringActive) {
+            return;
+        }
         dlog("Post-call guard ended");
         reevaluate();
     };
 
     private final PowerManager.OnThermalStatusChangedListener mThermalStatusListener = status -> {
+        if (!mIsRuntimeMonitoringActive) {
+            return;
+        }
         final boolean restricted = status >= PowerManager.THERMAL_STATUS_SEVERE;
         if (restricted == mIsThermalRestricted) {
             return;
@@ -156,11 +165,15 @@ public class Smart5gService extends SystemService {
         reevaluate();
     };
 
-    private final ContentObserver mSettingObserver;
+    private final ContentObserver mSmart5gSettingObserver;
+    private final ContentObserver mMobileDataSettingObserver;
 
     private final BroadcastReceiver mIntentReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            if (!mIsRuntimeMonitoringActive) {
+                return;
+            }
             final String action = intent.getAction();
             dlog("received intent: " + action);
             switch (action) {
@@ -195,6 +208,9 @@ public class Smart5gService extends SystemService {
             new ConnectivityManager.NetworkCallback() {
         @Override
         public void onAvailable(Network network) {
+            if (!mIsRuntimeMonitoringActive) {
+                return;
+            }
             if (!network.equals(mDefaultNetwork)) {
                 mDefaultNetwork = network;
                 mDefaultLinkProperties = null;
@@ -205,6 +221,9 @@ public class Smart5gService extends SystemService {
 
         @Override
         public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+            if (!mIsRuntimeMonitoringActive) {
+                return;
+            }
             if (network.equals(mDefaultNetwork)) {
                 updateDefaultNetworkState(network, caps);
             }
@@ -212,7 +231,7 @@ public class Smart5gService extends SystemService {
 
         @Override
         public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
-            if (!network.equals(mDefaultNetwork)) {
+            if (!mIsRuntimeMonitoringActive || !network.equals(mDefaultNetwork)) {
                 return;
             }
             mDefaultLinkProperties = linkProperties;
@@ -221,7 +240,7 @@ public class Smart5gService extends SystemService {
 
         @Override
         public void onLost(Network network) {
-            if (!network.equals(mDefaultNetwork)) {
+            if (!mIsRuntimeMonitoringActive || !network.equals(mDefaultNetwork)) {
                 return;
             }
             dlog("Default network lost");
@@ -259,6 +278,9 @@ public class Smart5gService extends SystemService {
     private final BroadcastReceiver mPackageReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            if (!mIsRuntimeMonitoringActive) {
+                return;
+            }
             if (intent.getData() != null) {
                 mGamePackageCache.remove(intent.getData().getSchemeSpecificPart());
             }
@@ -279,12 +301,18 @@ public class Smart5gService extends SystemService {
             new TetheringManager.TetheringEventCallback() {
         @Override
         public void onTetheredInterfacesChanged(List<String> interfaces) {
+            if (!mIsRuntimeMonitoringActive) {
+                return;
+            }
             mHasTetheredInterfaces = interfaces != null && !interfaces.isEmpty();
             updateTetheringActiveState();
         }
 
         @Override
         public void onUpstreamChanged(Network network) {
+            if (!mIsRuntimeMonitoringActive) {
+                return;
+            }
             boolean cellular = false;
             if (network != null) {
                 try {
@@ -360,11 +388,26 @@ public class Smart5gService extends SystemService {
         mHandlerThread.start();
         mHandler = new Handler(mHandlerThread.getLooper());
         mHandlerExecutor = new HandlerExecutor(mHandler);
-        mSettingObserver = new ContentObserver(mHandler) {
+        mSmart5gSettingObserver = new ContentObserver(mHandler) {
             @Override
             public void onChange(boolean selfChange) {
-                dlog("SettingObserver: onChange");
-                refreshSubscriptionSettingCaches();
+                dlog("Smart5gSettingObserver: onChange");
+                for (int i = 0; i < mSubscriptions.size(); i++) {
+                    mSubscriptions.valueAt(i).smart5gEnabled = null;
+                }
+                updateRuntimeMonitoringState();
+            }
+        };
+        mMobileDataSettingObserver = new ContentObserver(mHandler) {
+            @Override
+            public void onChange(boolean selfChange) {
+                if (!mIsRuntimeMonitoringActive) {
+                    return;
+                }
+                dlog("MobileDataSettingObserver: onChange");
+                for (int i = 0; i < mSubscriptions.size(); i++) {
+                    refreshDataConnectionAllowed(mSubscriptions.valueAt(i));
+                }
                 reevaluate();
             }
         };
@@ -396,10 +439,55 @@ public class Smart5gService extends SystemService {
 
     private void startMonitoring() {
         dlog("onBootPhase PHASE_BOOT_COMPLETED");
+        mSubManager.addOnSubscriptionsChangedListener(mHandlerExecutor, mSubListener);
+        updateSubscriptions();
+    }
+
+    private boolean shouldKeepRuntimeMonitorsActive() {
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            final SubscriptionState sub = mSubscriptions.valueAt(i);
+            if (isEnabled(sub.subId) || sub.appliedRestriction != RESTRICTION_NONE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void updateRuntimeMonitoringState() {
+        if (shouldKeepRuntimeMonitorsActive()) {
+            if (!mIsRuntimeMonitoringActive) {
+                registerRuntimeMonitors();
+            } else {
+                retryFailedCallStateSubscriptions();
+            }
+            reevaluate();
+        } else {
+            unregisterRuntimeMonitors();
+        }
+    }
+
+    private void addRuntimeCleanup(String label, Runnable action) {
+        mRuntimeCleanupActions.add(() -> {
+            try {
+                action.run();
+            } catch (RuntimeException e) {
+                Slog.w(TAG, "Unable to unregister " + label, e);
+            }
+        });
+    }
+
+    private void registerRuntimeMonitors() {
+        if (mIsRuntimeMonitoringActive) {
+            return;
+        }
+        dlog("Registering runtime monitors");
+        mIsRuntimeMonitoringActive = true;
         mIsInteractive = mPowerManager.isInteractive();
         mIsDeviceIdleMode = mPowerManager.isDeviceIdleMode();
         mIsPowerSaveMode = mPowerManager.isPowerSaveMode();
         mActiveDataSubId = SubscriptionManager.getDefaultDataSubscriptionId();
+        mHasActiveDataSubIdCallback = false;
+        mIsHighTraffic = true;
 
         final IntentFilter filter = new IntentFilter(ACTION_POWER_SAVE_MODE_CHANGED);
         filter.addAction(Intent.ACTION_SCREEN_ON);
@@ -407,33 +495,58 @@ public class Smart5gService extends SystemService {
         filter.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
         filter.addAction(ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED);
         mContext.registerReceiver(mIntentReceiver, filter, null, mHandler);
+        addRuntimeCleanup("intent receiver", () -> mContext.unregisterReceiver(mIntentReceiver));
 
-        mConnectivityManager.registerSystemDefaultNetworkCallback(
-                mDefaultNetworkCallback, mHandler);
+        try {
+            mConnectivityManager.registerSystemDefaultNetworkCallback(
+                    mDefaultNetworkCallback, mHandler);
+            addRuntimeCleanup("default network callback",
+                    () -> mConnectivityManager.unregisterNetworkCallback(mDefaultNetworkCallback));
+        } catch (RuntimeException e) {
+            Slog.w(TAG, "Unable to monitor default network", e);
+        }
         try {
             mIsThermalRestricted = mPowerManager.getCurrentThermalStatus()
                     >= PowerManager.THERMAL_STATUS_SEVERE;
             mPowerManager.addThermalStatusListener(mHandlerExecutor, mThermalStatusListener);
+            addRuntimeCleanup("thermal status listener",
+                    () -> mPowerManager.removeThermalStatusListener(mThermalStatusListener));
         } catch (RuntimeException e) {
             Slog.w(TAG, "Unable to monitor thermal status", e);
         }
-        mSubManager.addOnSubscriptionsChangedListener(mHandlerExecutor, mSubListener);
         try {
             mTelephonyManager.registerTelephonyCallback(
                     mHandlerExecutor, mActiveDataSubscriptionCallback);
+            addRuntimeCleanup("active data subscription callback",
+                    () -> mTelephonyManager.unregisterTelephonyCallback(
+                            mActiveDataSubscriptionCallback));
         } catch (RuntimeException e) {
             Slog.w(TAG, "Unable to monitor active data subscription", e);
         }
         if (mTetheringManager != null) {
-            mTetheringManager.registerTetheringEventCallback(
-                    mHandlerExecutor, mTetheringEventCallback);
+            try {
+                mTetheringManager.registerTetheringEventCallback(
+                        mHandlerExecutor, mTetheringEventCallback);
+                addRuntimeCleanup("tethering callback",
+                        () -> mTetheringManager.unregisterTetheringEventCallback(
+                                mTetheringEventCallback));
+            } catch (RuntimeException e) {
+                Slog.w(TAG, "Unable to monitor tethering", e);
+            }
         }
         try {
             ActivityManager.getService().registerUidObserver(mUidObserver,
                     ActivityManager.UID_OBSERVER_PROCSTATE | ActivityManager.UID_OBSERVER_GONE,
                     ActivityManager.PROCESS_STATE_TOP, null);
+            addRuntimeCleanup("uid observer", () -> {
+                try {
+                    ActivityManager.getService().unregisterUidObserver(mUidObserver);
+                } catch (RemoteException e) {
+                    Slog.w(TAG, "Unable to unregister uid observer", e);
+                }
+            });
             seedForegroundGameUids();
-        } catch (RemoteException e) {
+        } catch (RemoteException | RuntimeException e) {
             Slog.w(TAG, "Unable to monitor foreground games", e);
         }
         final IntentFilter packageFilter = new IntentFilter();
@@ -443,10 +556,58 @@ public class Smart5gService extends SystemService {
         packageFilter.addAction(Intent.ACTION_PACKAGE_REPLACED);
         packageFilter.addDataScheme("package");
         mContext.registerReceiverForAllUsers(mPackageReceiver, packageFilter, null, mHandler);
-        updateSubscriptions();
+        addRuntimeCleanup("package receiver", () -> mContext.unregisterReceiver(mPackageReceiver));
+
+        registerPerSubscriptionRuntimeMonitors();
+    }
+
+    private void unregisterRuntimeMonitors() {
+        if (!mIsRuntimeMonitoringActive) {
+            return;
+        }
+        dlog("Unregistering runtime monitors");
+        mIsRuntimeMonitoringActive = false;
+        cancelPostCallGuard();
+        cancelAllPendingDisables();
+        stopTrafficMonitoring();
+        unregisterSubscriptionCallbacks();
+        mContext.getContentResolver().unregisterContentObserver(mMobileDataSettingObserver);
+        for (int i = mRuntimeCleanupActions.size() - 1; i >= 0; i--) {
+            mRuntimeCleanupActions.get(i).run();
+        }
+        mRuntimeCleanupActions.clear();
+
+        mForegroundGameUids.clear();
+        mGamePackageCache.clear();
+        mIsGameActive = false;
+        mHasTetheredInterfaces = false;
+        mIsTetheringUpstreamCellular = false;
+        mIsTetheringActive = false;
+        mIsThermalRestricted = false;
+        mDefaultNetwork = null;
+        mDefaultLinkProperties = null;
+        mDefaultNetworkState = DEFAULT_NETWORK_NONE;
+        mCellularInterfaces = List.of();
+        mIsHighTraffic = true;
+        mHasActiveDataSubIdCallback = false;
+        mActiveDataSubId = INVALID_SUBSCRIPTION_ID;
+    }
+
+    private void registerPerSubscriptionRuntimeMonitors() {
+        final ContentResolver resolver = mContext.getContentResolver();
+        resolver.unregisterContentObserver(mMobileDataSettingObserver);
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            final SubscriptionState sub = mSubscriptions.valueAt(i);
+            resolver.registerContentObserver(Settings.Global.getUriFor(MOBILE_DATA + sub.subId),
+                    false, mMobileDataSettingObserver, UserHandle.USER_ALL);
+            registerSubscriptionCallback(sub);
+        }
     }
 
     private void handleUidStateChanged(int uid, int procState) {
+        if (!mIsRuntimeMonitoringActive) {
+            return;
+        }
         if (procState == ActivityManager.PROCESS_STATE_TOP && isGameUid(uid)) {
             mForegroundGameUids.add(uid);
         } else {
@@ -456,6 +617,9 @@ public class Smart5gService extends SystemService {
     }
 
     private void handleUidGone(int uid) {
+        if (!mIsRuntimeMonitoringActive) {
+            return;
+        }
         mForegroundGameUids.remove(uid);
         updateGameActiveState();
     }
@@ -472,7 +636,7 @@ public class Smart5gService extends SystemService {
                 mForegroundGameUids.add(process.uid);
             }
         }
-        updateGameActiveState();
+        mIsGameActive = !mForegroundGameUids.isEmpty();
     }
 
     private boolean isGameUid(int uid) {
@@ -594,8 +758,10 @@ public class Smart5gService extends SystemService {
         final int[] subscriptions = mSubManager.getActiveSubscriptionIdList();
         final int[] newSubIds = subscriptions != null ? subscriptions : new int[0];
         if (hasSameActiveSubscriptions(newSubIds)) {
-            retryFailedCallStateSubscriptions();
-            refreshActiveDataSubIdFromFallback();
+            if (mIsRuntimeMonitoringActive) {
+                retryFailedCallStateSubscriptions();
+                refreshActiveDataSubIdFromFallback();
+            }
             return;
         }
 
@@ -604,9 +770,10 @@ public class Smart5gService extends SystemService {
         unregisterSubscriptionCallbacks();
         cancelAllPendingDisables();
         mSubscriptions.clear();
-        mContext.getContentResolver().unregisterContentObserver(mSettingObserver);
-
         final ContentResolver resolver = mContext.getContentResolver();
+        resolver.unregisterContentObserver(mSmart5gSettingObserver);
+        resolver.unregisterContentObserver(mMobileDataSettingObserver);
+
         for (int subId : newSubIds) {
             final SubscriptionState oldSub = previous.get(subId);
             final SubscriptionState sub = new SubscriptionState(subId);
@@ -617,12 +784,19 @@ public class Smart5gService extends SystemService {
             mSubscriptions.put(subId, sub);
             migrateLegacySettingIfNeeded(subId);
             resolver.registerContentObserver(Settings.Global.getUriFor(SMART_5G + subId), false,
-                    mSettingObserver, UserHandle.USER_ALL);
-            resolver.registerContentObserver(Settings.Global.getUriFor(MOBILE_DATA + subId), false,
-                    mSettingObserver, UserHandle.USER_ALL);
-            registerSubscriptionCallback(sub);
+                    mSmart5gSettingObserver, UserHandle.USER_ALL);
         }
-        refreshActiveDataSubIdFromFallback();
+
+        if (shouldKeepRuntimeMonitorsActive()) {
+            if (mIsRuntimeMonitoringActive) {
+                registerPerSubscriptionRuntimeMonitors();
+            } else {
+                registerRuntimeMonitors();
+            }
+            refreshActiveDataSubIdFromFallback();
+        } else {
+            unregisterRuntimeMonitors();
+        }
     }
 
     private void retryFailedCallStateSubscriptions() {
@@ -712,6 +886,12 @@ public class Smart5gService extends SystemService {
             cancelCallStateRetry(sub);
             sub.callStateRetryCount = 0;
             sub.callStateFailed = false;
+            sub.callState = CALL_STATE_UNINITIALIZED;
+            sub.radioPowerState = RADIO_POWER_UNINITIALIZED;
+            sub.nrMode = NR_MODE_UNKNOWN;
+            sub.nrDualConnectivityEnabled = null;
+            sub.userAllowedNetworkTypes = null;
+            sub.dataAllowed = null;
             unregisterSubscriptionCallback(sub);
         }
     }
@@ -760,14 +940,6 @@ public class Smart5gService extends SystemService {
         }
     }
 
-    private void refreshSubscriptionSettingCaches() {
-        for (int i = 0; i < mSubscriptions.size(); i++) {
-            final SubscriptionState sub = mSubscriptions.valueAt(i);
-            sub.smart5gEnabled = null;
-            refreshDataConnectionAllowed(sub);
-        }
-    }
-
     private boolean isEnabled(int subId) {
         final SubscriptionState sub = mSubscriptions.get(subId);
         if (sub != null && sub.smart5gEnabled != null) {
@@ -810,8 +982,14 @@ public class Smart5gService extends SystemService {
     }
 
     private void reevaluate() {
+        if (!mIsRuntimeMonitoringActive) {
+            return;
+        }
         updateTrafficMonitoring();
         updateRadioPolicy();
+        if (!shouldKeepRuntimeMonitorsActive()) {
+            unregisterRuntimeMonitors();
+        }
     }
 
     private void updateRadioPolicy() {
@@ -1264,6 +1442,9 @@ public class Smart5gService extends SystemService {
             TelephonyCallback.ActiveDataSubscriptionIdListener {
         @Override
         public void onActiveDataSubscriptionIdChanged(int subId) {
+            if (!mIsRuntimeMonitoringActive) {
+                return;
+            }
             handleActiveDataSubIdChanged(subId);
         }
     }

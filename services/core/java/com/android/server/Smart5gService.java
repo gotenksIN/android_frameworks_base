@@ -26,6 +26,7 @@ import static android.telephony.TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_PO
 import static android.telephony.TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_USER;
 
 import android.app.ActivityManager;
+import android.app.AlarmManager;
 import android.app.UidObserver;
 import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
@@ -75,10 +76,11 @@ public class Smart5gService extends SystemService {
     private static final boolean DEBUG = true;
 
     private static final long DISABLE_DELAY_MS = 5_000;
+    private static final long DISABLE_COOLDOWN_MS = 60_000;
     private static final long POST_CALL_GUARD_MS = 4_000;
     private static final long CALL_STATE_RETRY_DELAY_MS = 2_000;
     private static final int MAX_CALL_STATE_RETRIES = 3;
-    private static final long TRAFFIC_POLL_INTERVAL_MS = 1_000;
+    private static final long TRAFFIC_POLL_INTERVAL_MS = 3_000;
     private static final long TRAFFIC_THRESHOLD_BYTES_PER_SECOND = 1024 * 1024L;
     private static final long TRAFFIC_MARGIN_BYTES_PER_SECOND = 200 * 1024L;
     private static final long TRAFFIC_HIGH_BYTES_PER_SECOND =
@@ -108,6 +110,7 @@ public class Smart5gService extends SystemService {
     private final Handler mHandler;
     private final Executor mHandlerExecutor;
     private final SparseArray<SubscriptionState> mSubscriptions = new SparseArray<>();
+    private final Map<String, Long> mInterfaceByteBaselines = new HashMap<>();
     private final Map<String, Boolean> mGamePackageCache = new HashMap<>();
     private final Set<Integer> mForegroundGameUids = new HashSet<>();
 
@@ -116,6 +119,7 @@ public class Smart5gService extends SystemService {
     private ConnectivityManager mConnectivityManager;
     private TetheringManager mTetheringManager;
     private PowerManager mPowerManager;
+    private AlarmManager mAlarmManager;
 
     private boolean mIsInteractive;
     private boolean mIsDeviceIdleMode;
@@ -130,7 +134,6 @@ public class Smart5gService extends SystemService {
     private boolean mHasActiveDataSubIdCallback;
     private Network mDefaultNetwork;
     private List<String> mCellularInterfaces = List.of();
-    private long mLastMobileBytes;
     private long mLastTrafficSampleElapsed;
     private boolean mIsPostCallGuardActive;
 
@@ -278,12 +281,33 @@ public class Smart5gService extends SystemService {
             }
 
             final long now = SystemClock.elapsedRealtime();
-            final long mobileBytes = getMobileBytes();
-            if (mobileBytes >= 0 && mLastMobileBytes >= 0
-                    && mobileBytes >= mLastMobileBytes && now > mLastTrafficSampleElapsed) {
-                final long byteDelta = mobileBytes - mLastMobileBytes;
-                final long timeDelta = now - mLastTrafficSampleElapsed;
-                final long bytesPerSecond = (long) (byteDelta * 1000.0 / timeDelta);
+            final long timeDelta = now - mLastTrafficSampleElapsed;
+            long totalDelta = 0;
+            boolean hasValidDelta = false;
+            for (String interfaceName : mCellularInterfaces) {
+                final long rxBytes;
+                final long txBytes;
+                try {
+                    rxBytes = TrafficStats.getRxBytes(interfaceName);
+                    txBytes = TrafficStats.getTxBytes(interfaceName);
+                } catch (RuntimeException e) {
+                    Slog.w(TAG, "Unable to read traffic stats for " + interfaceName, e);
+                    mInterfaceByteBaselines.remove(interfaceName);
+                    continue;
+                }
+                if (rxBytes < 0 || txBytes < 0) {
+                    mInterfaceByteBaselines.remove(interfaceName);
+                    continue;
+                }
+                final long currentBytes = rxBytes + txBytes;
+                final Long previousBytes = mInterfaceByteBaselines.put(interfaceName, currentBytes);
+                if (previousBytes != null && currentBytes >= previousBytes) {
+                    totalDelta += currentBytes - previousBytes;
+                    hasValidDelta = true;
+                }
+            }
+            if (hasValidDelta && timeDelta > 0) {
+                final long bytesPerSecond = (long) (totalDelta * 1000.0 / timeDelta);
                 final boolean wasHighTraffic = mIsHighTraffic;
                 if (bytesPerSecond >= TRAFFIC_HIGH_BYTES_PER_SECOND) {
                     mIsHighTraffic = true;
@@ -295,7 +319,6 @@ public class Smart5gService extends SystemService {
                     reevaluate();
                 }
             }
-            mLastMobileBytes = mobileBytes;
             mLastTrafficSampleElapsed = now;
             mHandler.postDelayed(this, TRAFFIC_POLL_INTERVAL_MS);
         }
@@ -312,6 +335,7 @@ public class Smart5gService extends SystemService {
             @Override
             public void onChange(boolean selfChange) {
                 dlog("SettingObserver: onChange");
+                refreshSubscriptionSettingCaches();
                 reevaluate();
             }
         };
@@ -338,6 +362,7 @@ public class Smart5gService extends SystemService {
         mConnectivityManager = mContext.getSystemService(ConnectivityManager.class);
         mTetheringManager = mContext.getSystemService(TetheringManager.class);
         mPowerManager = mContext.getSystemService(PowerManager.class);
+        mAlarmManager = mContext.getSystemService(AlarmManager.class);
     }
 
     private void startMonitoring() {
@@ -538,6 +563,7 @@ public class Smart5gService extends SystemService {
             final SubscriptionState sub = new SubscriptionState(subId);
             if (oldSub != null) {
                 sub.appliedRestriction = oldSub.appliedRestriction;
+                sub.lastDisableElapsed = oldSub.lastDisableElapsed;
             }
             mSubscriptions.put(subId, sub);
             migrateLegacySettingIfNeeded(subId);
@@ -685,22 +711,52 @@ public class Smart5gService extends SystemService {
         }
     }
 
+    private void refreshSubscriptionSettingCaches() {
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            final SubscriptionState sub = mSubscriptions.valueAt(i);
+            sub.smart5gEnabled = null;
+            refreshDataConnectionAllowed(sub);
+        }
+    }
+
     private boolean isEnabled(int subId) {
-        return Settings.Global.getInt(mContext.getContentResolver(), SMART_5G + subId, 0) == 1;
+        final SubscriptionState sub = mSubscriptions.get(subId);
+        if (sub != null && sub.smart5gEnabled != null) {
+            return sub.smart5gEnabled;
+        }
+        final boolean enabled =
+                Settings.Global.getInt(mContext.getContentResolver(), SMART_5G + subId, 0) == 1;
+        if (sub != null) {
+            sub.smart5gEnabled = enabled;
+        }
+        return enabled;
     }
 
     private boolean isDataConnectionAllowed(int subId) {
         final SubscriptionState sub = mSubscriptions.get(subId);
+        if (sub != null && sub.dataAllowed != null) {
+            return sub.dataAllowed;
+        }
+        if (sub != null) {
+            return refreshDataConnectionAllowed(sub);
+        }
         try {
-            final boolean allowed =
-                    mTelephonyManager.createForSubscriptionId(subId).isDataConnectionAllowed();
-            if (sub != null) {
-                sub.lastDataAllowed = allowed;
-            }
-            return allowed;
+            return mTelephonyManager.createForSubscriptionId(subId).isDataConnectionAllowed();
         } catch (RuntimeException e) {
             Slog.w(TAG, "Unable to read data state for subId " + subId, e);
-            return sub != null && sub.lastDataAllowed != null ? sub.lastDataAllowed : true;
+            return true;
+        }
+    }
+
+    private boolean refreshDataConnectionAllowed(SubscriptionState sub) {
+        try {
+            final boolean allowed =
+                    mTelephonyManager.createForSubscriptionId(sub.subId).isDataConnectionAllowed();
+            sub.dataAllowed = allowed;
+            return allowed;
+        } catch (RuntimeException e) {
+            Slog.w(TAG, "Unable to read data state for subId " + sub.subId, e);
+            return sub.dataAllowed != null ? sub.dataAllowed : true;
         }
     }
 
@@ -878,17 +934,39 @@ public class Smart5gService extends SystemService {
         mIsPostCallGuardActive = false;
     }
 
+    private boolean isAlreadyRestricted(SubscriptionState sub) {
+        if (sub.nrMode == NR_MODE_SA) {
+            return sub.appliedRestriction == RESTRICTION_POWER;
+        }
+        if (sub.appliedRestriction == RESTRICTION_POWER) {
+            if (hasHardDisableReason(sub) || !canUsePowerReasonFallback()) {
+                return true;
+            }
+            return sub.nrDualConnectivityEnabled == null;
+        }
+        return sub.appliedRestriction == RESTRICTION_ENDC
+                && Boolean.FALSE.equals(sub.nrDualConnectivityEnabled);
+    }
+
     private void scheduleDisable(SubscriptionState sub) {
-        if (sub.pendingDisableRunnable != null) {
+        if (sub.pendingDisableAlarm != null || isAlreadyRestricted(sub)) {
             return;
         }
-        final Runnable runnable = new Runnable() {
+        final long now = SystemClock.elapsedRealtime();
+        long delayMs = DISABLE_DELAY_MS;
+        if (sub.lastDisableElapsed >= 0) {
+            final long elapsedSinceLastDisable = now - sub.lastDisableElapsed;
+            if (elapsedSinceLastDisable < DISABLE_COOLDOWN_MS) {
+                delayMs = Math.max(delayMs, DISABLE_COOLDOWN_MS - elapsedSinceLastDisable);
+            }
+        }
+        final AlarmManager.OnAlarmListener listener = new AlarmManager.OnAlarmListener() {
             @Override
-            public void run() {
-                if (sub.pendingDisableRunnable != this) {
+            public void onAlarm() {
+                if (sub.pendingDisableAlarm != this) {
                     return;
                 }
-                sub.pendingDisableRunnable = null;
+                sub.pendingDisableAlarm = null;
                 if (mSubscriptions.get(sub.subId) != sub) {
                     return;
                 }
@@ -898,9 +976,14 @@ public class Smart5gService extends SystemService {
                 }
             }
         };
-        sub.pendingDisableRunnable = runnable;
-        mHandler.postDelayed(runnable, DISABLE_DELAY_MS);
-        dlog("Scheduled 5G disable for subId " + sub.subId);
+        sub.pendingDisableAlarm = listener;
+        if (mAlarmManager != null) {
+            mAlarmManager.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, now + delayMs,
+                    TAG + ".disable." + sub.subId, listener, mHandler);
+        } else {
+            mHandler.postDelayed(listener::onAlarm, delayMs);
+        }
+        dlog("Scheduled 5G disable for subId " + sub.subId + " in " + delayMs + "ms");
     }
 
     private void cancelPendingDisable(int subId) {
@@ -914,9 +997,11 @@ public class Smart5gService extends SystemService {
     }
 
     private void cancelPendingDisable(SubscriptionState sub) {
-        if (sub.pendingDisableRunnable != null) {
-            mHandler.removeCallbacks(sub.pendingDisableRunnable);
-            sub.pendingDisableRunnable = null;
+        if (sub.pendingDisableAlarm != null) {
+            if (mAlarmManager != null) {
+                mAlarmManager.cancel(sub.pendingDisableAlarm);
+            }
+            sub.pendingDisableAlarm = null;
             dlog("Cancelled 5G disable for subId " + sub.subId);
         }
     }
@@ -974,6 +1059,7 @@ public class Smart5gService extends SystemService {
                         && hasNonNrAllowedByUser(tm, sub)
                         && set5gAllowedForPowerReason(tm, sub.subId, false)) {
                     sub.appliedRestriction = RESTRICTION_POWER;
+                    sub.lastDisableElapsed = SystemClock.elapsedRealtime();
                 }
                 return;
             }
@@ -987,6 +1073,7 @@ public class Smart5gService extends SystemService {
             final int endcResult = setNrDualConnectivityState(tm, sub, false);
             if (endcResult == ENDC_RESULT_SUCCESS) {
                 sub.appliedRestriction = RESTRICTION_ENDC;
+                sub.lastDisableElapsed = SystemClock.elapsedRealtime();
                 return;
             }
             if (endcResult == ENDC_RESULT_UNCHANGED || endcResult == ENDC_RESULT_TRANSIENT_ERROR) {
@@ -998,6 +1085,7 @@ public class Smart5gService extends SystemService {
             if (allowPowerReasonFallback && hasNonNrAllowedByUser(tm, sub)
                     && set5gAllowedForPowerReason(tm, sub.subId, false)) {
                 sub.appliedRestriction = RESTRICTION_POWER;
+                sub.lastDisableElapsed = SystemClock.elapsedRealtime();
             }
         } catch (RuntimeException e) {
             Slog.w(TAG, "Unable to update 5G policy for subId " + sub.subId, e);
@@ -1072,12 +1160,27 @@ public class Smart5gService extends SystemService {
             if (!mIsTrafficMonitoring) {
                 mIsTrafficMonitoring = true;
                 mIsHighTraffic = true;
-                mLastMobileBytes = getMobileBytes();
+                mInterfaceByteBaselines.clear();
+                seedInterfaceByteBaselines();
                 mLastTrafficSampleElapsed = SystemClock.elapsedRealtime();
                 mHandler.postDelayed(mTrafficPollRunnable, TRAFFIC_POLL_INTERVAL_MS);
             }
         } else {
             stopTrafficMonitoring();
+        }
+    }
+
+    private void seedInterfaceByteBaselines() {
+        for (String interfaceName : mCellularInterfaces) {
+            try {
+                final long rxBytes = TrafficStats.getRxBytes(interfaceName);
+                final long txBytes = TrafficStats.getTxBytes(interfaceName);
+                if (rxBytes >= 0 && txBytes >= 0) {
+                    mInterfaceByteBaselines.put(interfaceName, rxBytes + txBytes);
+                }
+            } catch (RuntimeException e) {
+                Slog.w(TAG, "Unable to read traffic stats for " + interfaceName, e);
+            }
         }
     }
 
@@ -1090,6 +1193,8 @@ public class Smart5gService extends SystemService {
                 && isNrAllowedByUser(subId)
                 && !mIsPowerSaveMode
                 && !mIsThermalRestricted
+                && !mIsGameActive
+                && !mIsTetheringActive
                 && mDefaultNetworkState == DEFAULT_NETWORK_CELLULAR
                 && !mCellularInterfaces.isEmpty()
                 && mIsInteractive
@@ -1102,31 +1207,8 @@ public class Smart5gService extends SystemService {
         }
         mIsTrafficMonitoring = false;
         mHandler.removeCallbacks(mTrafficPollRunnable);
-        mLastMobileBytes = -1;
+        mInterfaceByteBaselines.clear();
         mLastTrafficSampleElapsed = 0;
-    }
-
-    private long getMobileBytes() {
-        if (mCellularInterfaces.isEmpty()) {
-            return -1;
-        }
-        long totalBytes = 0;
-        for (String interfaceName : mCellularInterfaces) {
-            final long rxBytes;
-            final long txBytes;
-            try {
-                rxBytes = TrafficStats.getRxBytes(interfaceName);
-                txBytes = TrafficStats.getTxBytes(interfaceName);
-            } catch (RuntimeException e) {
-                Slog.w(TAG, "Unable to read traffic stats for " + interfaceName, e);
-                return -1;
-            }
-            if (rxBytes < 0 || txBytes < 0) {
-                return -1;
-            }
-            totalBytes += rxBytes + txBytes;
-        }
-        return totalBytes;
     }
 
     private final class ActiveDataSubscriptionCallback extends TelephonyCallback implements
@@ -1139,10 +1221,12 @@ public class Smart5gService extends SystemService {
 
     private static final class SubscriptionState {
         final int subId;
-        Runnable pendingDisableRunnable;
+        AlarmManager.OnAlarmListener pendingDisableAlarm;
+        long lastDisableElapsed = -1;
         Boolean nrDualConnectivityEnabled;
         Long userAllowedNetworkTypes;
-        Boolean lastDataAllowed;
+        Boolean smart5gEnabled;
+        Boolean dataAllowed;
         SubscriptionCallback callback;
         Runnable callStateRetryRunnable;
         int callStateRetryCount;
@@ -1199,6 +1283,7 @@ public class Smart5gService extends SystemService {
                 return;
             }
             dlog("Data enabled changed for subId " + mSub.subId + ": " + enabled);
+            refreshDataConnectionAllowed(mSub);
             reevaluate();
         }
 

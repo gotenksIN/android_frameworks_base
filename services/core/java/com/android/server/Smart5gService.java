@@ -37,6 +37,7 @@ import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.database.ContentObserver;
+import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
@@ -109,7 +110,9 @@ public class Smart5gService extends SystemService {
     private enum FreezeReason {
         CALL_UNINITIALIZED("call_state_uninitialized"),
         CELLULAR_CALL("cellular_call"),
-        POST_CALL_GUARD("post_call_guard");
+        POST_CALL_GUARD("post_call_guard"),
+        CELLULAR_VOIP("cellular_voip"),
+        POST_VOIP_GUARD("post_voip_guard");
 
         final String label;
         FreezeReason(String label) { this.label = label; }
@@ -153,6 +156,7 @@ public class Smart5gService extends SystemService {
     private TetheringManager mTetheringManager;
     private PowerManager mPowerManager;
     private AlarmManager mAlarmManager;
+    private AudioManager mAudioManager;
 
     private boolean mIsInteractive;
     private boolean mIsDeviceIdleMode;
@@ -168,6 +172,8 @@ public class Smart5gService extends SystemService {
     private boolean mIsRuntimeMonitoringActive;
     private boolean mIsShuttingDown;
     private boolean mIsPostCallGuardActive;
+    private boolean mIsVoipAudioActive;
+    private boolean mIsPostVoipGuardActive;
     private int mDefaultNetworkState = DEFAULT_NETWORK_NONE;
     private int mDefaultDataSubId = INVALID_SUBSCRIPTION_ID;
     private int mActiveDataSubId = INVALID_SUBSCRIPTION_ID;
@@ -183,6 +189,16 @@ public class Smart5gService extends SystemService {
             reevaluate();
         }
     };
+
+    private final Runnable mPostVoipGuardRunnable = () -> {
+        mIsPostVoipGuardActive = false;
+        if (mIsRuntimeMonitoringActive) {
+            dlog("Post-VoIP guard ended");
+            reevaluate();
+        }
+    };
+
+    private final AudioManager.OnModeChangedListener mAudioModeListener;
 
     private final PowerManager.OnThermalStatusChangedListener mThermalStatusListener = status -> {
         if (!mIsRuntimeMonitoringActive) return;
@@ -427,6 +443,17 @@ public class Smart5gService extends SystemService {
         mHandlerThread.start();
         mHandler = new Handler(mHandlerThread.getLooper());
         mHandlerExecutor = new HandlerExecutor(mHandler);
+        mAudioModeListener = mode -> {
+            if (!mIsRuntimeMonitoringActive) return;
+            final boolean voip = isVoipAudioMode(mode);
+            if (voip == mIsVoipAudioActive) return;
+            mIsVoipAudioActive = voip;
+            dlog("VoIP audio active: " + voip);
+            mHandler.removeCallbacks(mPostVoipGuardRunnable);
+            mIsPostVoipGuardActive = !voip;
+            if (!voip) mHandler.postDelayed(mPostVoipGuardRunnable, POST_CALL_GUARD_MS);
+            reevaluate();
+        };
         mSmart5gSettingObserver = new ContentObserver(mHandler) {
             @Override
             public void onChange(boolean selfChange) {
@@ -457,6 +484,7 @@ public class Smart5gService extends SystemService {
                 mTetheringManager = mContext.getSystemService(TetheringManager.class);
                 mPowerManager = mContext.getSystemService(PowerManager.class);
                 mAlarmManager = mContext.getSystemService(AlarmManager.class);
+                mAudioManager = mContext.getSystemService(AudioManager.class);
             });
         } else if (phase == SystemService.PHASE_BOOT_COMPLETED) {
             mHandler.post(() -> {
@@ -543,6 +571,12 @@ public class Smart5gService extends SystemService {
                     mTetheringManager.registerTetheringEventCallback(
                             mHandlerExecutor, mTetheringCallback));
         }
+        if (mAudioManager != null) {
+            safeRun("monitor audio mode", () -> {
+                mAudioManager.addOnModeChangedListener(mHandlerExecutor, mAudioModeListener);
+                mIsVoipAudioActive = isVoipAudioMode(mAudioManager.getMode());
+            });
+        }
         try {
             ActivityManager.getService().registerUidObserver(mUidObserver,
                     ActivityManager.UID_OBSERVER_PROCSTATE | ActivityManager.UID_OBSERVER_GONE,
@@ -579,7 +613,10 @@ public class Smart5gService extends SystemService {
         dlog("Unregistering runtime monitors");
         mIsRuntimeMonitoringActive = false;
         mHandler.removeCallbacks(mPostCallGuardRunnable);
+        mHandler.removeCallbacks(mPostVoipGuardRunnable);
         mIsPostCallGuardActive = false;
+        mIsPostVoipGuardActive = false;
+        mIsVoipAudioActive = false;
         cancelAllPendingDisables();
         stopTrafficMonitoring();
         unregisterSubscriptionCallbacks();
@@ -592,6 +629,10 @@ public class Smart5gService extends SystemService {
                 Slog.w(TAG, "Unable to unregister uid observer", e);
             }
         });
+        if (mAudioManager != null) {
+            safeRun("unregister audio mode listener", () ->
+                    mAudioManager.removeOnModeChangedListener(mAudioModeListener));
+        }
         if (mTetheringManager != null) {
             safeRun("unregister tethering callback", () ->
                     mTetheringManager.unregisterTetheringEventCallback(mTetheringCallback));
@@ -842,7 +883,16 @@ public class Smart5gService extends SystemService {
         }
         if (hasActiveCellularCall()) return FreezeReason.CELLULAR_CALL;
         if (mIsPostCallGuardActive) return FreezeReason.POST_CALL_GUARD;
+        if ((mIsVoipAudioActive || mIsPostVoipGuardActive)
+                && mDefaultNetworkState == DEFAULT_NETWORK_CELLULAR) {
+            return mIsVoipAudioActive ? FreezeReason.CELLULAR_VOIP : FreezeReason.POST_VOIP_GUARD;
+        }
         return null;
+    }
+
+    private static boolean isVoipAudioMode(int mode) {
+        return mode == AudioManager.MODE_IN_COMMUNICATION
+                || mode == AudioManager.MODE_COMMUNICATION_REDIRECT;
     }
 
     private boolean hasActiveCellularCall() {

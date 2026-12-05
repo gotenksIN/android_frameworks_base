@@ -89,9 +89,7 @@ public class Smart5gService extends SystemService {
     private final ServiceThread mHandlerThread;
     private final Handler mHandler;
     private final Executor mHandlerExecutor;
-    private final SparseArray<Runnable> mPendingDisableRunnables = new SparseArray<>();
-    private final SparseArray<Boolean> mNrDualConnectivityStates = new SparseArray<>();
-    private final Map<Integer, CallStateCallback> mCallStateCallbacks = new HashMap<>();
+    private final SparseArray<SubscriptionState> mSubscriptions = new SparseArray<>();
     private final Map<String, Boolean> mGamePackageCache = new HashMap<>();
     private final Set<Integer> mForegroundGameUids = new HashSet<>();
 
@@ -110,7 +108,6 @@ public class Smart5gService extends SystemService {
     private boolean mIsHighTraffic = true;
     private boolean mIsTrafficMonitoring;
     private int mDefaultNetworkState = DEFAULT_NETWORK_NONE;
-    private int[] mActiveSubIds = new int[0];
     private int mActiveDataSubId = INVALID_SUBSCRIPTION_ID;
     private boolean mHasActiveDataSubIdCallback;
     private Network mDefaultNetwork;
@@ -486,56 +483,72 @@ public class Smart5gService extends SystemService {
         return true;
     }
 
+    private boolean hasSameActiveSubscriptions(int[] newSubIds) {
+        if (newSubIds.length != mSubscriptions.size()) {
+            return false;
+        }
+        for (int subId : newSubIds) {
+            if (mSubscriptions.get(subId) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private void updateSubscriptions() {
         final int[] subscriptions = mSubManager.getActiveSubscriptionIdList();
         final int[] newSubIds = subscriptions != null ? subscriptions : new int[0];
-        if (Arrays.equals(newSubIds, mActiveSubIds)) {
+        if (hasSameActiveSubscriptions(newSubIds)) {
             refreshActiveDataSubIdFromFallback();
             return;
         }
 
-        dlog("Active subs changed, was: " + Arrays.toString(mActiveSubIds)
-                + ", now: " + Arrays.toString(newSubIds));
-        unregisterCallStateCallbacks();
+        dlog("Active subs changed, now: " + Arrays.toString(newSubIds));
+        unregisterSubscriptionCallbacks();
         cancelAllPendingDisables();
-        mNrDualConnectivityStates.clear();
+        mSubscriptions.clear();
         mContext.getContentResolver().unregisterContentObserver(mSettingObserver);
-        mActiveSubIds = newSubIds;
 
         final ContentResolver resolver = mContext.getContentResolver();
-        for (int subId : mActiveSubIds) {
+        for (int subId : newSubIds) {
+            final SubscriptionState sub = new SubscriptionState(subId);
+            mSubscriptions.put(subId, sub);
             migrateLegacySettingIfNeeded(subId);
             resolver.registerContentObserver(Settings.Global.getUriFor(SMART_5G + subId), false,
                     mSettingObserver, UserHandle.USER_ALL);
             resolver.registerContentObserver(Settings.Global.getUriFor(MOBILE_DATA + subId), false,
                     mSettingObserver, UserHandle.USER_ALL);
-            registerCallStateCallback(subId);
+            registerSubscriptionCallback(sub);
         }
         refreshActiveDataSubIdFromFallback();
     }
 
-    private void registerCallStateCallback(int subId) {
+    private void registerSubscriptionCallback(SubscriptionState sub) {
         try {
-            final TelephonyManager tm = mTelephonyManager.createForSubscriptionId(subId);
-            final CallStateCallback callback = new CallStateCallback(subId, tm);
-            mCallStateCallbacks.put(subId, callback);
+            final TelephonyManager tm = mTelephonyManager.createForSubscriptionId(sub.subId);
+            final SubscriptionCallback callback = new SubscriptionCallback(sub, tm);
+            sub.callback = callback;
             tm.registerTelephonyCallback(mHandlerExecutor, callback);
         } catch (SecurityException | IllegalStateException | NullPointerException
                 | DeadSystemRuntimeException e) {
-            Slog.w(TAG, "Unable to monitor call state for subId " + subId, e);
+            Slog.w(TAG, "Unable to monitor call state for subId " + sub.subId, e);
         }
     }
 
-    private void unregisterCallStateCallbacks() {
-        for (CallStateCallback callback : mCallStateCallbacks.values()) {
+    private void unregisterSubscriptionCallbacks() {
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            final SubscriptionState sub = mSubscriptions.valueAt(i);
+            if (sub.callback == null) {
+                continue;
+            }
             try {
-                callback.mTelephonyManager.unregisterTelephonyCallback(callback);
+                sub.callback.mTelephonyManager.unregisterTelephonyCallback(sub.callback);
             } catch (SecurityException | IllegalStateException | NullPointerException
                     | DeadSystemRuntimeException e) {
                 Slog.w(TAG, "Unable to unregister call state callback", e);
             }
+            sub.callback = null;
         }
-        mCallStateCallbacks.clear();
     }
 
     private void handleActiveDataSubIdChanged(int callbackSubId) {
@@ -607,18 +620,19 @@ public class Smart5gService extends SystemService {
         }
 
         final boolean allowPowerReasonFallback = !hasActiveCall();
-        for (int subId : mActiveSubIds) {
-            if (shouldDisable5g(subId)) {
-                scheduleDisable(subId);
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            final SubscriptionState sub = mSubscriptions.valueAt(i);
+            if (shouldDisable5g(sub)) {
+                scheduleDisable(sub);
             } else {
-                cancelPendingDisable(subId);
-                set5gAllowed(subId, true, allowPowerReasonFallback);
+                cancelPendingDisable(sub);
+                set5gAllowed(sub, true, allowPowerReasonFallback);
             }
         }
     }
 
-    private boolean shouldDisable5g(int subId) {
-        if (!isEnabled(subId)) {
+    private boolean shouldDisable5g(SubscriptionState sub) {
+        if (!isEnabled(sub.subId)) {
             return false;
         }
         if (mIsThermalRestricted) {
@@ -626,13 +640,13 @@ public class Smart5gService extends SystemService {
         }
         final int activeDataSubId = getActiveDataSubId();
         if (SubscriptionManager.isValidSubscriptionId(activeDataSubId)
-                && subId != activeDataSubId) {
+                && sub.subId != activeDataSubId) {
             return true;
         }
         if (mIsTetheringActive) {
             return false;
         }
-        if (!isDataConnectionAllowed(subId)) {
+        if (!isDataConnectionAllowed(sub.subId)) {
             return true;
         }
         if (mIsPowerSaveMode) {
@@ -651,9 +665,9 @@ public class Smart5gService extends SystemService {
     }
 
     private boolean hasUninitializedCallState() {
-        for (int subId : mActiveSubIds) {
-            final CallStateCallback callback = mCallStateCallbacks.get(subId);
-            if (callback == null || callback.mCallState == CALL_STATE_UNINITIALIZED) {
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            final SubscriptionState sub = mSubscriptions.valueAt(i);
+            if (sub.callback == null || sub.callState == CALL_STATE_UNINITIALIZED) {
                 return true;
             }
         }
@@ -661,9 +675,10 @@ public class Smart5gService extends SystemService {
     }
 
     private boolean hasActiveCall() {
-        for (CallStateCallback callback : mCallStateCallbacks.values()) {
-            if (callback.mCallState != CALL_STATE_UNINITIALIZED
-                    && callback.mCallState != TelephonyManager.CALL_STATE_IDLE) {
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            final SubscriptionState sub = mSubscriptions.valueAt(i);
+            if (sub.callState != CALL_STATE_UNINITIALIZED
+                    && sub.callState != TelephonyManager.CALL_STATE_IDLE) {
                 return true;
             }
         }
@@ -683,76 +698,83 @@ public class Smart5gService extends SystemService {
         mIsPostCallGuardActive = false;
     }
 
-    private void scheduleDisable(int subId) {
-        if (mPendingDisableRunnables.get(subId) != null) {
+    private void scheduleDisable(SubscriptionState sub) {
+        if (sub.pendingDisableRunnable != null) {
             return;
         }
         final Runnable runnable = new Runnable() {
             @Override
             public void run() {
-                if (mPendingDisableRunnables.get(subId) != this) {
+                if (sub.pendingDisableRunnable != this) {
                     return;
                 }
-                mPendingDisableRunnables.remove(subId);
+                sub.pendingDisableRunnable = null;
+                if (mSubscriptions.get(sub.subId) != sub) {
+                    return;
+                }
                 if (!hasUninitializedCallState() && !mIsPostCallGuardActive
-                        && shouldDisable5g(subId)) {
-                    set5gAllowed(subId, false, !hasActiveCall());
+                        && shouldDisable5g(sub)) {
+                    set5gAllowed(sub, false, !hasActiveCall());
                 }
             }
         };
-        mPendingDisableRunnables.put(subId, runnable);
+        sub.pendingDisableRunnable = runnable;
         mHandler.postDelayed(runnable, DISABLE_DELAY_MS);
-        dlog("Scheduled 5G disable for subId " + subId);
+        dlog("Scheduled 5G disable for subId " + sub.subId);
     }
 
     private void cancelPendingDisable(int subId) {
         if (!SubscriptionManager.isValidSubscriptionId(subId)) {
             return;
         }
-        final Runnable runnable = mPendingDisableRunnables.get(subId);
-        if (runnable != null) {
-            mPendingDisableRunnables.remove(subId);
-            mHandler.removeCallbacks(runnable);
-            dlog("Cancelled 5G disable for subId " + subId);
+        final SubscriptionState sub = mSubscriptions.get(subId);
+        if (sub != null) {
+            cancelPendingDisable(sub);
+        }
+    }
+
+    private void cancelPendingDisable(SubscriptionState sub) {
+        if (sub.pendingDisableRunnable != null) {
+            mHandler.removeCallbacks(sub.pendingDisableRunnable);
+            sub.pendingDisableRunnable = null;
+            dlog("Cancelled 5G disable for subId " + sub.subId);
         }
     }
 
     private void cancelAllPendingDisables() {
-        for (int i = 0; i < mPendingDisableRunnables.size(); i++) {
-            mHandler.removeCallbacks(mPendingDisableRunnables.valueAt(i));
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            cancelPendingDisable(mSubscriptions.valueAt(i));
         }
-        mPendingDisableRunnables.clear();
     }
 
     private void set5gAllowed(
-            int subId, boolean allowed, boolean allowPowerReasonFallback) {
+            SubscriptionState sub, boolean allowed, boolean allowPowerReasonFallback) {
         try {
-            final TelephonyManager tm = mTelephonyManager.createForSubscriptionId(subId);
+            final TelephonyManager tm = mTelephonyManager.createForSubscriptionId(sub.subId);
             if ((tm.getSupportedRadioAccessFamily()
                     & TelephonyManager.NETWORK_TYPE_BITMASK_NR) == 0) {
                 return;
             }
-            if (setNrDualConnectivityState(tm, subId, allowed)) {
+            if (setNrDualConnectivityState(tm, sub, allowed)) {
                 return;
             }
             if (allowPowerReasonFallback) {
-                set5gAllowedForPowerReason(tm, subId, allowed);
+                set5gAllowedForPowerReason(tm, sub.subId, allowed);
             }
         } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to update 5G policy for subId " + subId, e);
+            Slog.w(TAG, "Unable to update 5G policy for subId " + sub.subId, e);
         }
     }
 
     private boolean setNrDualConnectivityState(
-            TelephonyManager tm, int subId, boolean allowed) {
-        final Boolean currentState = mNrDualConnectivityStates.get(subId);
-        if (currentState != null && currentState == allowed) {
+            TelephonyManager tm, SubscriptionState sub, boolean allowed) {
+        if (sub.nrDualConnectivityEnabled != null && sub.nrDualConnectivityEnabled == allowed) {
             return true;
         }
         try {
             if (!tm.isRadioInterfaceCapabilitySupported(
                     TelephonyManager.CAPABILITY_NR_DUAL_CONNECTIVITY_CONFIGURATION_AVAILABLE)) {
-                mNrDualConnectivityStates.remove(subId);
+                sub.nrDualConnectivityEnabled = null;
                 return false;
             }
             final int state = allowed
@@ -760,19 +782,19 @@ public class Smart5gService extends SystemService {
                     : TelephonyManager.NR_DUAL_CONNECTIVITY_DISABLE;
             final int result = tm.setNrDualConnectivityState(state);
             if (result != TelephonyManager.ENABLE_NR_DUAL_CONNECTIVITY_SUCCESS) {
-                Slog.w(TAG, "Unable to update NR dual connectivity for subId " + subId
+                Slog.w(TAG, "Unable to update NR dual connectivity for subId " + sub.subId
                         + ", result=" + result);
-                mNrDualConnectivityStates.remove(subId);
+                sub.nrDualConnectivityEnabled = null;
                 return false;
             }
-            mNrDualConnectivityStates.put(subId, allowed);
+            sub.nrDualConnectivityEnabled = allowed;
             dlog((allowed ? "Enabled" : "Disabled")
-                    + " NR dual connectivity for subId " + subId);
-            set5gAllowedForPowerReason(tm, subId, true);
+                    + " NR dual connectivity for subId " + sub.subId);
+            set5gAllowedForPowerReason(tm, sub.subId, true);
             return true;
         } catch (RuntimeException e) {
-            Slog.w(TAG, "Unable to update NR dual connectivity for subId " + subId, e);
-            mNrDualConnectivityStates.remove(subId);
+            Slog.w(TAG, "Unable to update NR dual connectivity for subId " + sub.subId, e);
+            sub.nrDualConnectivityEnabled = null;
             return false;
         }
     }
@@ -852,25 +874,36 @@ public class Smart5gService extends SystemService {
         }
     }
 
-    private final class CallStateCallback extends TelephonyCallback implements
-            TelephonyCallback.CallStateListener, TelephonyCallback.DataEnabledListener {
-        private final int mSubId;
-        private final TelephonyManager mTelephonyManager;
-        private int mCallState = CALL_STATE_UNINITIALIZED;
+    private static final class SubscriptionState {
+        final int subId;
+        Runnable pendingDisableRunnable;
+        Boolean nrDualConnectivityEnabled;
+        SubscriptionCallback callback;
+        int callState = CALL_STATE_UNINITIALIZED;
 
-        CallStateCallback(int subId, TelephonyManager telephonyManager) {
-            mSubId = subId;
+        SubscriptionState(int subId) {
+            this.subId = subId;
+        }
+    }
+
+    private final class SubscriptionCallback extends TelephonyCallback implements
+            TelephonyCallback.CallStateListener, TelephonyCallback.DataEnabledListener {
+        private final SubscriptionState mSub;
+        private final TelephonyManager mTelephonyManager;
+
+        SubscriptionCallback(SubscriptionState sub, TelephonyManager telephonyManager) {
+            mSub = sub;
             mTelephonyManager = telephonyManager;
         }
 
         @Override
         public void onCallStateChanged(int state) {
-            if (state == mCallState) {
+            if (mSub.callback != this || state == mSub.callState) {
                 return;
             }
             final boolean wasActiveCall = hasActiveCall();
-            mCallState = state;
-            dlog("Call state changed for subId " + mSubId + ": " + state);
+            mSub.callState = state;
+            dlog("Call state changed for subId " + mSub.subId + ": " + state);
             final boolean isActiveCall = hasActiveCall();
             if (wasActiveCall && !isActiveCall) {
                 startPostCallGuard();
@@ -882,7 +915,10 @@ public class Smart5gService extends SystemService {
 
         @Override
         public void onDataEnabledChanged(boolean enabled, int reason) {
-            dlog("Data enabled changed for subId " + mSubId + ": " + enabled);
+            if (mSub.callback != this) {
+                return;
+            }
+            dlog("Data enabled changed for subId " + mSub.subId + ": " + enabled);
             reevaluate();
         }
     }

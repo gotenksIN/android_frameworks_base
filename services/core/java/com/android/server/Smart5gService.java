@@ -19,7 +19,7 @@ package com.android.server;
 
 import static android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED;
 import static android.provider.Settings.Global.MOBILE_DATA;
-import static android.provider.Settings.System.SMART_5G;
+import static android.provider.Settings.Global.SMART_5G;
 import static android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID;
 import static android.telephony.TelephonyManager.ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED;
 import static android.telephony.TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_POWER;
@@ -163,9 +163,6 @@ public class Smart5gService extends SystemService {
                     break;
                 case ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED:
                     refreshActiveDataSubIdFromFallback();
-                    break;
-                case Intent.ACTION_USER_SWITCHED:
-                    reevaluate();
                     break;
                 default:
                     Slog.e(TAG, "Unhandled intent: " + action);
@@ -342,7 +339,6 @@ public class Smart5gService extends SystemService {
         filter.addAction(Intent.ACTION_SCREEN_OFF);
         filter.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
         filter.addAction(ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED);
-        filter.addAction(Intent.ACTION_USER_SWITCHED);
         mContext.registerReceiver(mIntentReceiver, filter, null, mHandler);
 
         mConnectivityManager.registerSystemDefaultNetworkCallback(
@@ -508,7 +504,8 @@ public class Smart5gService extends SystemService {
 
         final ContentResolver resolver = mContext.getContentResolver();
         for (int subId : mActiveSubIds) {
-            resolver.registerContentObserver(Settings.System.getUriFor(SMART_5G + subId), false,
+            migrateLegacySettingIfNeeded(subId);
+            resolver.registerContentObserver(Settings.Global.getUriFor(SMART_5G + subId), false,
                     mSettingObserver, UserHandle.USER_ALL);
             resolver.registerContentObserver(Settings.Global.getUriFor(MOBILE_DATA + subId), false,
                     mSettingObserver, UserHandle.USER_ALL);
@@ -571,9 +568,21 @@ public class Smart5gService extends SystemService {
         return SubscriptionManager.getDefaultDataSubscriptionId();
     }
 
+    private void migrateLegacySettingIfNeeded(int subId) {
+        final ContentResolver resolver = mContext.getContentResolver();
+        final String key = SMART_5G + subId;
+        if (Settings.Global.getString(resolver, key) != null) {
+            return;
+        }
+        final String legacyValue = Settings.System.getStringForUser(
+                resolver, key, UserHandle.USER_SYSTEM);
+        if ("0".equals(legacyValue) || "1".equals(legacyValue)) {
+            Settings.Global.putString(resolver, key, legacyValue);
+        }
+    }
+
     private boolean isEnabled(int subId) {
-        return Settings.System.getIntForUser(mContext.getContentResolver(), SMART_5G + subId, 0,
-                UserHandle.USER_CURRENT) == 1;
+        return Settings.Global.getInt(mContext.getContentResolver(), SMART_5G + subId, 0) == 1;
     }
 
     private boolean isDataConnectionAllowed(int subId) {

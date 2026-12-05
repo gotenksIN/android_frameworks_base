@@ -1934,7 +1934,7 @@ public final class SystemServer implements Dumpable {
 
             if (mPackageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_RADIO_ACCESS)) {
                 t.traceBegin("StartSmart5gService");
-                mSystemServiceManager.startService(Smart5gService.class);
+                mDumper.addDumpable(mSystemServiceManager.startService(Smart5gService.class));
                 t.traceEnd();
             }
 

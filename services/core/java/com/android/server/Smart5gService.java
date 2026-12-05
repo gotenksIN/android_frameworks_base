@@ -60,9 +60,14 @@ import android.telephony.ServiceState;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
+import android.util.Dumpable;
+import android.util.IndentingPrintWriter;
+import android.util.LocalLog;
 import android.util.Slog;
 import android.util.SparseArray;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -73,7 +78,7 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 
 /* Not smart enough yet, but we're getting there */
-public class Smart5gService extends SystemService {
+public class Smart5gService extends SystemService implements Dumpable {
 
     private static final String TAG = "Smart5gService";
     private static final boolean DEBUG = Build.IS_DEBUGGABLE;
@@ -82,6 +87,8 @@ public class Smart5gService extends SystemService {
     private static final long DISABLE_COOLDOWN_MS = 60_000L;
     private static final long POST_CALL_GUARD_MS = 4_000L;
     private static final long TRAFFIC_POLL_INTERVAL_MS = 3_000L;
+    private static final long DUMP_TIMEOUT_MS = 2_000L;
+    private static final int LOCAL_LOG_LINES = 32;
     private static final long TRAFFIC_HIGH_BPS = 1224 * 1024L;
     private static final long TRAFFIC_LOW_BPS = 824 * 1024L;
     private static final int HIGH_TRAFFIC_SAMPLES_REQUIRED = 2;
@@ -101,6 +108,9 @@ public class Smart5gService extends SystemService {
     private static final int RESTRICTION_ENDC = 1;
     private static final int RESTRICTION_SA_POWER = 2;
     private static final int RESTRICTION_LEGACY_POWER = 3;
+    private static final String[] NET_STATE_NAMES = {"none", "cellular", "non_cellular"};
+    private static final String[] NR_MODE_NAMES = {"unknown", "none", "nsa", "sa"};
+    private static final String[] RESTRICTION_NAMES = {"none", "endc", "sa_power", "legacy_power"};
 
     private static final int ENDC_SUCCESS = 0;
     private static final int ENDC_UNCHANGED = 1;
@@ -149,6 +159,7 @@ public class Smart5gService extends SystemService {
     private final Map<String, Long> mInterfaceByteBaselines = new HashMap<>();
     private final Map<String, Boolean> mGamePackageCache = new HashMap<>();
     private final Set<Integer> mForegroundGameUids = new HashSet<>();
+    private final LocalLog mTransitionLog = new LocalLog(LOCAL_LOG_LINES);
 
     private TelephonyManager mTelephonyManager;
     private SubscriptionManager mSubManager;
@@ -174,6 +185,7 @@ public class Smart5gService extends SystemService {
     private boolean mIsPostCallGuardActive;
     private boolean mIsVoipAudioActive;
     private boolean mIsPostVoipGuardActive;
+    private FreezeReason mLastFreezeReason;
     private int mDefaultNetworkState = DEFAULT_NETWORK_NONE;
     private int mDefaultDataSubId = INVALID_SUBSCRIPTION_ID;
     private int mActiveDataSubId = INVALID_SUBSCRIPTION_ID;
@@ -472,6 +484,63 @@ public class Smart5gService extends SystemService {
     }
 
     @Override
+    public String getDumpableName() { return TAG; }
+
+    @Override
+    public void dump(PrintWriter pw, String[] args) {
+        final StringWriter sw = new StringWriter();
+        final IndentingPrintWriter ipw = new IndentingPrintWriter(sw, "  ");
+        if (mHandler.runWithScissors(() -> { dumpOnHandler(ipw); ipw.flush(); }, DUMP_TIMEOUT_MS)) {
+            pw.print(sw);
+        } else {
+            pw.println("Timed out waiting for Smart5gService handler");
+        }
+        pw.flush();
+    }
+
+    private void dumpOnHandler(IndentingPrintWriter ipw) {
+        final long now = SystemClock.elapsedRealtime();
+        final FreezeReason freeze = evaluateFreezeReason();
+        ipw.println("Smart5gService:");
+        ipw.increaseIndent();
+        ipw.println("monitoring=" + mIsRuntimeMonitoringActive
+                + " freeze=" + (freeze != null ? freeze.label : "none")
+                + " interactive=" + mIsInteractive + " doze=" + mIsDeviceIdleMode
+                + " powerSave=" + mIsPowerSaveMode + " thermal=" + mIsThermalRestricted);
+        ipw.println("defaultNet=" + NET_STATE_NAMES[mDefaultNetworkState]
+                + " cellularIfaces=" + mCellularInterfaces + " tethering=" + mIsTetheringActive
+                + " game=" + mIsGameActive + " postCallGuard=" + mIsPostCallGuardActive
+                + " voip=" + mIsVoipAudioActive + " postVoipGuard=" + mIsPostVoipGuardActive);
+        ipw.println("trafficMonitoring=" + mIsTrafficMonitoring
+                + " highTraffic=" + mIsHighTraffic + " highSamples=" + mHighTrafficSamples
+                + " dds=" + mDefaultDataSubId + " activeDataSub=" + getActiveDataSubId());
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            final SubscriptionState s = mSubscriptions.valueAt(i);
+            final long pendingMs = s.pendingDisableAlarm != null
+                    ? Math.max(0L, s.pendingDisableTargetElapsed - now) : -1L;
+            final long cooldownMs = s.lastDisableElapsed >= 0
+                    ? Math.max(0L, DISABLE_COOLDOWN_MS - (now - s.lastDisableElapsed)) : 0L;
+            ipw.println("subId=" + s.subId + " enabled=" + s.smart5gEnabled
+                    + " data=" + s.dataEnabled + " nrMode=" + NR_MODE_NAMES[s.nrMode]
+                    + " restriction=" + RESTRICTION_NAMES[s.appliedRestriction]
+                    + " reason=" + (s.lastReason != null ? s.lastReason.label : "none")
+                    + " endc=" + s.endcEnabled + " endcUnsupported=" + s.endcUnsupported
+                    + " call=" + s.callState + " radio=" + s.radioPowerState
+                    + " pendingMs=" + pendingMs + " cooldownMs=" + cooldownMs);
+        }
+        ipw.println("Transitions:");
+        ipw.increaseIndent();
+        mTransitionLog.dump(ipw);
+        ipw.decreaseIndent();
+        ipw.decreaseIndent();
+    }
+
+    private void logTransition(String msg) {
+        mTransitionLog.log(msg);
+        dlog(msg);
+    }
+
+    @Override
     public void onStart() { Slog.v(TAG, "Starting Smart5gService"); }
 
     @Override
@@ -537,7 +606,7 @@ public class Smart5gService extends SystemService {
 
     private void registerRuntimeMonitors() {
         if (mIsRuntimeMonitoringActive) return;
-        dlog("Registering runtime monitors");
+        logTransition("Registering runtime monitors");
         mIsRuntimeMonitoringActive = true;
         mIsInteractive = mPowerManager.isInteractive();
         mIsDeviceIdleMode = mPowerManager.isDeviceIdleMode();
@@ -610,8 +679,9 @@ public class Smart5gService extends SystemService {
 
     private void unregisterRuntimeMonitors() {
         if (!mIsRuntimeMonitoringActive) return;
-        dlog("Unregistering runtime monitors");
+        logTransition("Unregistering runtime monitors");
         mIsRuntimeMonitoringActive = false;
+        mLastFreezeReason = null;
         mHandler.removeCallbacks(mPostCallGuardRunnable);
         mHandler.removeCallbacks(mPostVoipGuardRunnable);
         mIsPostCallGuardActive = false;
@@ -862,7 +932,8 @@ public class Smart5gService extends SystemService {
             if (power != NETWORK_TYPE_BITMASK_UNKNOWN && (power & NETWORK_TYPE_BITMASK_NR) == 0) {
                 sub.appliedRestriction = sub.endcUnsupported
                         ? RESTRICTION_LEGACY_POWER : RESTRICTION_SA_POWER;
-                dlog("Adopted existing REASON_POWER restriction for subId " + sub.subId);
+                logTransition("Adopted " + RESTRICTION_NAMES[sub.appliedRestriction]
+                        + " for subId " + sub.subId);
             }
         });
     }
@@ -912,8 +983,13 @@ public class Smart5gService extends SystemService {
             return;
         }
         final FreezeReason freeze = evaluateFreezeReason();
+        if (freeze != mLastFreezeReason) {
+            logTransition(freeze != null
+                    ? "Freeze entered: " + freeze.label
+                    : "Freeze exited: " + mLastFreezeReason.label);
+            mLastFreezeReason = freeze;
+        }
         if (freeze != null) {
-            dlog("Holding radio policy: " + freeze.label);
             cancelAllPendingDisables();
             return;
         }
@@ -978,6 +1054,7 @@ public class Smart5gService extends SystemService {
             public void onAlarm() {
                 if (sub.pendingDisableAlarm != this) return;
                 sub.pendingDisableAlarm = null;
+                sub.pendingDisableTargetElapsed = -1;
                 if (mSubscriptions.get(sub.subId) != sub) return;
                 if (mIsShuttingDown || evaluateFreezeReason() != null) {
                     cancelAllPendingDisables();
@@ -987,6 +1064,7 @@ public class Smart5gService extends SystemService {
             }
         };
         sub.pendingDisableAlarm = listener;
+        sub.pendingDisableTargetElapsed = now + delayMs;
         if (mAlarmManager != null) {
             mAlarmManager.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, now + delayMs,
                     TAG + ".disable." + sub.subId, listener, mHandler);
@@ -1000,6 +1078,7 @@ public class Smart5gService extends SystemService {
         if (sub.pendingDisableAlarm == null) return;
         if (mAlarmManager != null) mAlarmManager.cancel(sub.pendingDisableAlarm);
         sub.pendingDisableAlarm = null;
+        sub.pendingDisableTargetElapsed = -1;
         dlog("Cancelled 5G disable for subId " + sub.subId);
     }
 
@@ -1035,6 +1114,7 @@ public class Smart5gService extends SystemService {
                         && set5gAllowedForPowerReason(sub, false)) {
                     sub.appliedRestriction = RESTRICTION_SA_POWER;
                     sub.lastDisableElapsed = SystemClock.elapsedRealtime();
+                    logSubTransition(sub, "Restricted", RESTRICTION_SA_POWER);
                 }
                 return;
             }
@@ -1043,6 +1123,7 @@ public class Smart5gService extends SystemService {
                 if (result == ENDC_SUCCESS) {
                     sub.appliedRestriction = RESTRICTION_ENDC;
                     sub.lastDisableElapsed = SystemClock.elapsedRealtime();
+                    logSubTransition(sub, "Restricted", RESTRICTION_ENDC);
                     return;
                 }
                 if (result == ENDC_UNCHANGED) {
@@ -1059,6 +1140,7 @@ public class Smart5gService extends SystemService {
                     && set5gAllowedForPowerReason(sub, false)) {
                 sub.appliedRestriction = RESTRICTION_LEGACY_POWER;
                 sub.lastDisableElapsed = SystemClock.elapsedRealtime();
+                logSubTransition(sub, "Restricted", RESTRICTION_LEGACY_POWER);
             }
         } catch (RuntimeException e) {
             Slog.w(TAG, "Unable to restrict 5G for subId " + sub.subId, e);
@@ -1067,23 +1149,30 @@ public class Smart5gService extends SystemService {
 
     private void actuateAllow(SubscriptionState sub) {
         try {
-            if (sub.appliedRestriction == RESTRICTION_SA_POWER
-                    || sub.appliedRestriction == RESTRICTION_LEGACY_POWER) {
+            final int prev = sub.appliedRestriction;
+            if (prev == RESTRICTION_SA_POWER || prev == RESTRICTION_LEGACY_POWER) {
                 if (set5gAllowedForPowerReason(sub, true)) {
                     sub.appliedRestriction = RESTRICTION_NONE;
+                    logSubTransition(sub, "Restored", prev);
                 }
                 return;
             }
-            if (sub.appliedRestriction == RESTRICTION_ENDC) {
+            if (prev == RESTRICTION_ENDC) {
                 final int result = setNrDualConnectivityState(sub, true);
                 if (result == ENDC_SUCCESS || result == ENDC_UNCHANGED
                         || result == ENDC_UNSUPPORTED) {
                     sub.appliedRestriction = RESTRICTION_NONE;
+                    logSubTransition(sub, "Restored", prev);
                 }
             }
         } catch (RuntimeException e) {
             Slog.w(TAG, "Unable to restore 5G for subId " + sub.subId, e);
         }
+    }
+
+    private void logSubTransition(SubscriptionState sub, String action, int restriction) {
+        logTransition(action + " subId=" + sub.subId + " via " + RESTRICTION_NAMES[restriction]
+                + " (" + (sub.lastReason != null ? sub.lastReason.label : "none") + ")");
     }
 
     private int setNrDualConnectivityState(SubscriptionState sub, boolean allowed) {
@@ -1207,6 +1296,7 @@ public class Smart5gService extends SystemService {
         Reason lastReason;
         SubscriptionCallback callback;
         AlarmManager.OnAlarmListener pendingDisableAlarm;
+        long pendingDisableTargetElapsed = -1;
         long lastDisableElapsed = -1;
 
         SubscriptionState(int subId, TelephonyManager tm) {

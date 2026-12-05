@@ -23,6 +23,7 @@ import static android.provider.Settings.Global.SMART_5G;
 import static android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID;
 import static android.telephony.TelephonyManager.ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED;
 import static android.telephony.TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_POWER;
+import static android.telephony.TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_USER;
 
 import android.app.ActivityManager;
 import android.app.UidObserver;
@@ -49,6 +50,10 @@ import android.os.RemoteException;
 import android.os.SystemClock;
 import android.os.UserHandle;
 import android.provider.Settings;
+import android.telephony.AccessNetworkConstants;
+import android.telephony.DataSpecificRegistrationInfo;
+import android.telephony.NetworkRegistrationInfo;
+import android.telephony.ServiceState;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
@@ -84,6 +89,17 @@ public class Smart5gService extends SystemService {
     private static final int DEFAULT_NETWORK_CELLULAR = 1;
     private static final int DEFAULT_NETWORK_NON_CELLULAR = 2;
     private static final int CALL_STATE_UNINITIALIZED = -1;
+    private static final int NR_MODE_UNKNOWN = 0;
+    private static final int NR_MODE_NONE = 1;
+    private static final int NR_MODE_NSA = 2;
+    private static final int NR_MODE_SA = 3;
+    private static final int RESTRICTION_NONE = 0;
+    private static final int RESTRICTION_ENDC = 1;
+    private static final int RESTRICTION_POWER = 2;
+    private static final int ENDC_RESULT_SUCCESS = 0;
+    private static final int ENDC_RESULT_UNCHANGED = 1;
+    private static final int ENDC_RESULT_UNSUPPORTED = 2;
+    private static final int ENDC_RESULT_TRANSIENT_ERROR = 3;
 
     private final Context mContext;
     private final ServiceThread mHandlerThread;
@@ -632,15 +648,16 @@ public class Smart5gService extends SystemService {
     }
 
     private boolean shouldDisable5g(SubscriptionState sub) {
-        if (!isEnabled(sub.subId)) {
+        if (!isEnabled(sub.subId) || !hasNonNrAllowedByUser(sub)) {
             return false;
+        }
+        if (sub.nrMode == NR_MODE_SA) {
+            return hasHardDisableReason(sub);
         }
         if (mIsThermalRestricted) {
             return true;
         }
-        final int activeDataSubId = getActiveDataSubId();
-        if (SubscriptionManager.isValidSubscriptionId(activeDataSubId)
-                && sub.subId != activeDataSubId) {
+        if (isNonDataSub(sub.subId)) {
             return true;
         }
         if (mIsTetheringActive) {
@@ -662,6 +679,71 @@ public class Smart5gService extends SystemService {
             return !mIsGameActive && !mIsHighTraffic;
         }
         return false;
+    }
+
+    private boolean hasHardDisableReason(SubscriptionState sub) {
+        return mIsThermalRestricted || isNonDataSub(sub.subId) || mIsPowerSaveMode;
+    }
+
+    private boolean isNonDataSub(int subId) {
+        final int activeDataSubId = getActiveDataSubId();
+        return SubscriptionManager.isValidSubscriptionId(activeDataSubId)
+                && subId != activeDataSubId;
+    }
+
+    private boolean isServingCellEndcCapable(int subId) {
+        final SubscriptionState sub = mSubscriptions.get(subId);
+        return sub != null && sub.nrMode == NR_MODE_NSA;
+    }
+
+    private Long getUserAllowedNetworkTypes(TelephonyManager tm, SubscriptionState sub) {
+        if (sub != null && sub.userAllowedNetworkTypes != null) {
+            return sub.userAllowedNetworkTypes;
+        }
+        try {
+            final long types = tm.getAllowedNetworkTypesForReason(ALLOWED_NETWORK_TYPES_REASON_USER);
+            if (sub != null) {
+                sub.userAllowedNetworkTypes = types;
+            }
+            return types;
+        } catch (RuntimeException e) {
+            Slog.w(TAG, "Unable to read user allowed network types for subId "
+                    + (sub != null ? sub.subId : INVALID_SUBSCRIPTION_ID), e);
+            return null;
+        }
+    }
+
+    private boolean isNrAllowedByUser(int subId) {
+        final SubscriptionState sub = mSubscriptions.get(subId);
+        if (sub != null && sub.userAllowedNetworkTypes != null) {
+            return (sub.userAllowedNetworkTypes & TelephonyManager.NETWORK_TYPE_BITMASK_NR) != 0;
+        }
+        try {
+            final TelephonyManager tm = mTelephonyManager.createForSubscriptionId(subId);
+            final Long types = getUserAllowedNetworkTypes(tm, sub);
+            return types != null && (types & TelephonyManager.NETWORK_TYPE_BITMASK_NR) != 0;
+        } catch (RuntimeException e) {
+            Slog.w(TAG, "Unable to read user allowed network types for subId " + subId, e);
+            return false;
+        }
+    }
+
+    private boolean hasNonNrAllowedByUser(SubscriptionState sub) {
+        if (sub.userAllowedNetworkTypes != null) {
+            return (sub.userAllowedNetworkTypes & ~TelephonyManager.NETWORK_TYPE_BITMASK_NR) != 0;
+        }
+        try {
+            final TelephonyManager tm = mTelephonyManager.createForSubscriptionId(sub.subId);
+            return hasNonNrAllowedByUser(tm, sub);
+        } catch (RuntimeException e) {
+            Slog.w(TAG, "Unable to read user allowed network types for subId " + sub.subId, e);
+            return false;
+        }
+    }
+
+    private boolean hasNonNrAllowedByUser(TelephonyManager tm, SubscriptionState sub) {
+        final Long types = getUserAllowedNetworkTypes(tm, sub);
+        return types != null && (types & ~TelephonyManager.NETWORK_TYPE_BITMASK_NR) != 0;
     }
 
     private boolean hasUninitializedCallState() {
@@ -751,55 +833,115 @@ public class Smart5gService extends SystemService {
             SubscriptionState sub, boolean allowed, boolean allowPowerReasonFallback) {
         try {
             final TelephonyManager tm = mTelephonyManager.createForSubscriptionId(sub.subId);
-            if ((tm.getSupportedRadioAccessFamily()
-                    & TelephonyManager.NETWORK_TYPE_BITMASK_NR) == 0) {
+            final long supportedRaf = tm.getSupportedRadioAccessFamily();
+            if (supportedRaf == TelephonyManager.NETWORK_TYPE_BITMASK_UNKNOWN) {
                 return;
             }
-            if (setNrDualConnectivityState(tm, sub, allowed)) {
+            if ((supportedRaf & TelephonyManager.NETWORK_TYPE_BITMASK_NR) == 0) {
+                if (sub.appliedRestriction == RESTRICTION_ENDC) {
+                    sub.appliedRestriction = RESTRICTION_NONE;
+                } else if (sub.appliedRestriction == RESTRICTION_POWER
+                        && allowPowerReasonFallback) {
+                    set5gAllowedForPowerReason(tm, sub.subId, true);
+                    sub.appliedRestriction = RESTRICTION_NONE;
+                }
                 return;
             }
-            if (allowPowerReasonFallback) {
-                set5gAllowedForPowerReason(tm, sub.subId, allowed);
+            if (allowed) {
+                if (sub.appliedRestriction == RESTRICTION_POWER) {
+                    if (allowPowerReasonFallback) {
+                        set5gAllowedForPowerReason(tm, sub.subId, true);
+                        sub.appliedRestriction = RESTRICTION_NONE;
+                    }
+                    return;
+                }
+                final int endcResult = setNrDualConnectivityState(tm, sub, true);
+                if (endcResult == ENDC_RESULT_SUCCESS || endcResult == ENDC_RESULT_UNCHANGED) {
+                    sub.appliedRestriction = RESTRICTION_NONE;
+                    return;
+                }
+                if (endcResult == ENDC_RESULT_UNSUPPORTED && allowPowerReasonFallback) {
+                    set5gAllowedForPowerReason(tm, sub.subId, true);
+                    sub.appliedRestriction = RESTRICTION_NONE;
+                }
+                return;
+            }
+            if (sub.nrMode == NR_MODE_SA) {
+                if (sub.appliedRestriction == RESTRICTION_ENDC) {
+                    if (setNrDualConnectivityState(tm, sub, true) == ENDC_RESULT_TRANSIENT_ERROR) {
+                        return;
+                    }
+                    sub.appliedRestriction = RESTRICTION_NONE;
+                }
+                if (sub.appliedRestriction != RESTRICTION_POWER && allowPowerReasonFallback
+                        && hasNonNrAllowedByUser(tm, sub)
+                        && set5gAllowedForPowerReason(tm, sub.subId, false)) {
+                    sub.appliedRestriction = RESTRICTION_POWER;
+                }
+                return;
+            }
+            if (sub.appliedRestriction == RESTRICTION_POWER) {
+                if (hasHardDisableReason(sub) || !allowPowerReasonFallback) {
+                    return;
+                }
+                set5gAllowedForPowerReason(tm, sub.subId, true);
+                sub.appliedRestriction = RESTRICTION_NONE;
+            }
+            final int endcResult = setNrDualConnectivityState(tm, sub, false);
+            if (endcResult == ENDC_RESULT_SUCCESS) {
+                sub.appliedRestriction = RESTRICTION_ENDC;
+                return;
+            }
+            if (endcResult == ENDC_RESULT_UNCHANGED || endcResult == ENDC_RESULT_TRANSIENT_ERROR) {
+                return;
+            }
+            if (sub.appliedRestriction == RESTRICTION_ENDC) {
+                sub.appliedRestriction = RESTRICTION_NONE;
+            }
+            if (allowPowerReasonFallback && hasNonNrAllowedByUser(tm, sub)
+                    && set5gAllowedForPowerReason(tm, sub.subId, false)) {
+                sub.appliedRestriction = RESTRICTION_POWER;
             }
         } catch (RuntimeException e) {
             Slog.w(TAG, "Unable to update 5G policy for subId " + sub.subId, e);
         }
     }
 
-    private boolean setNrDualConnectivityState(
+    private int setNrDualConnectivityState(
             TelephonyManager tm, SubscriptionState sub, boolean allowed) {
         if (sub.nrDualConnectivityEnabled != null && sub.nrDualConnectivityEnabled == allowed) {
-            return true;
+            return ENDC_RESULT_UNCHANGED;
         }
         try {
-            if (!tm.isRadioInterfaceCapabilitySupported(
-                    TelephonyManager.CAPABILITY_NR_DUAL_CONNECTIVITY_CONFIGURATION_AVAILABLE)) {
-                sub.nrDualConnectivityEnabled = null;
-                return false;
-            }
             final int state = allowed
                     ? TelephonyManager.NR_DUAL_CONNECTIVITY_ENABLE
                     : TelephonyManager.NR_DUAL_CONNECTIVITY_DISABLE;
             final int result = tm.setNrDualConnectivityState(state);
-            if (result != TelephonyManager.ENABLE_NR_DUAL_CONNECTIVITY_SUCCESS) {
-                Slog.w(TAG, "Unable to update NR dual connectivity for subId " + sub.subId
-                        + ", result=" + result);
-                sub.nrDualConnectivityEnabled = null;
-                return false;
+            if (result == TelephonyManager.ENABLE_NR_DUAL_CONNECTIVITY_SUCCESS) {
+                sub.nrDualConnectivityEnabled = allowed;
+                dlog((allowed ? "Enabled" : "Disabled")
+                        + " NR dual connectivity for subId " + sub.subId);
+                return ENDC_RESULT_SUCCESS;
             }
-            sub.nrDualConnectivityEnabled = allowed;
-            dlog((allowed ? "Enabled" : "Disabled")
-                    + " NR dual connectivity for subId " + sub.subId);
-            set5gAllowedForPowerReason(tm, sub.subId, true);
-            return true;
+            Slog.w(TAG, "Unable to update NR dual connectivity for subId " + sub.subId
+                    + ", result=" + result);
+            sub.nrDualConnectivityEnabled = null;
+            if (result == TelephonyManager.ENABLE_NR_DUAL_CONNECTIVITY_NOT_SUPPORTED) {
+                return ENDC_RESULT_UNSUPPORTED;
+            }
+            return ENDC_RESULT_TRANSIENT_ERROR;
+        } catch (UnsupportedOperationException e) {
+            Slog.w(TAG, "NR dual connectivity unsupported for subId " + sub.subId, e);
+            sub.nrDualConnectivityEnabled = null;
+            return ENDC_RESULT_UNSUPPORTED;
         } catch (RuntimeException e) {
             Slog.w(TAG, "Unable to update NR dual connectivity for subId " + sub.subId, e);
             sub.nrDualConnectivityEnabled = null;
-            return false;
+            return ENDC_RESULT_TRANSIENT_ERROR;
         }
     }
 
-    private void set5gAllowedForPowerReason(
+    private boolean set5gAllowedForPowerReason(
             TelephonyManager tm, int subId, boolean allowed) {
         final long currentTypes = tm.getAllowedNetworkTypesForReason(
                 ALLOWED_NETWORK_TYPES_REASON_POWER);
@@ -807,10 +949,11 @@ public class Smart5gService extends SystemService {
                 ? currentTypes | TelephonyManager.NETWORK_TYPE_BITMASK_NR
                 : currentTypes & ~TelephonyManager.NETWORK_TYPE_BITMASK_NR;
         if (updatedTypes == currentTypes) {
-            return;
+            return false;
         }
         tm.setAllowedNetworkTypesForReason(ALLOWED_NETWORK_TYPES_REASON_POWER, updatedTypes);
         dlog((allowed ? "Enabled" : "Disabled") + " 5G for subId " + subId);
+        return true;
     }
 
     private void updateTrafficMonitoring() {
@@ -832,6 +975,8 @@ public class Smart5gService extends SystemService {
         return SubscriptionManager.isValidSubscriptionId(subId)
                 && isEnabled(subId)
                 && isDataConnectionAllowed(subId)
+                && isServingCellEndcCapable(subId)
+                && isNrAllowedByUser(subId)
                 && !mIsPowerSaveMode
                 && !mIsThermalRestricted
                 && mDefaultNetworkState == DEFAULT_NETWORK_CELLULAR
@@ -878,8 +1023,11 @@ public class Smart5gService extends SystemService {
         final int subId;
         Runnable pendingDisableRunnable;
         Boolean nrDualConnectivityEnabled;
+        Long userAllowedNetworkTypes;
         SubscriptionCallback callback;
         int callState = CALL_STATE_UNINITIALIZED;
+        int nrMode = NR_MODE_UNKNOWN;
+        int appliedRestriction = RESTRICTION_NONE;
 
         SubscriptionState(int subId) {
             this.subId = subId;
@@ -887,7 +1035,9 @@ public class Smart5gService extends SystemService {
     }
 
     private final class SubscriptionCallback extends TelephonyCallback implements
-            TelephonyCallback.CallStateListener, TelephonyCallback.DataEnabledListener {
+            TelephonyCallback.CallStateListener, TelephonyCallback.DataEnabledListener,
+            TelephonyCallback.ServiceStateListener,
+            TelephonyCallback.AllowedNetworkTypesListener {
         private final SubscriptionState mSub;
         private final TelephonyManager mTelephonyManager;
 
@@ -921,6 +1071,51 @@ public class Smart5gService extends SystemService {
             dlog("Data enabled changed for subId " + mSub.subId + ": " + enabled);
             reevaluate();
         }
+
+        @Override
+        public void onServiceStateChanged(ServiceState serviceState) {
+            if (mSub.callback != this) {
+                return;
+            }
+            final int nrMode = resolveNrMode(serviceState);
+            if (nrMode == mSub.nrMode) {
+                return;
+            }
+            mSub.nrMode = nrMode;
+            dlog("NR mode changed for subId " + mSub.subId + ": " + nrMode);
+            reevaluate();
+        }
+
+        @Override
+        public void onAllowedNetworkTypesChanged(int reason, long allowedNetworkType) {
+            if (mSub.callback != this || reason != ALLOWED_NETWORK_TYPES_REASON_USER) {
+                return;
+            }
+            if (mSub.userAllowedNetworkTypes != null
+                    && mSub.userAllowedNetworkTypes == allowedNetworkType) {
+                return;
+            }
+            mSub.userAllowedNetworkTypes = allowedNetworkType;
+            dlog("User allowed network types changed for subId " + mSub.subId
+                    + ": " + allowedNetworkType);
+            reevaluate();
+        }
+    }
+
+    private static int resolveNrMode(ServiceState serviceState) {
+        if (serviceState == null) {
+            return NR_MODE_UNKNOWN;
+        }
+        final NetworkRegistrationInfo regInfo = serviceState.getNetworkRegistrationInfo(
+                NetworkRegistrationInfo.DOMAIN_PS, AccessNetworkConstants.TRANSPORT_TYPE_WWAN);
+        if (regInfo == null || !regInfo.isRegistered()) {
+            return NR_MODE_NONE;
+        }
+        if (regInfo.getAccessNetworkTechnology() == TelephonyManager.NETWORK_TYPE_NR) {
+            return NR_MODE_SA;
+        }
+        final DataSpecificRegistrationInfo dsri = regInfo.getDataSpecificInfo();
+        return (dsri != null && dsri.isEnDcAvailable) ? NR_MODE_NSA : NR_MODE_NONE;
     }
 
     private static void dlog(String msg) {

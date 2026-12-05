@@ -41,7 +41,6 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.TetheringManager;
 import android.net.TrafficStats;
-import android.os.DeadSystemRuntimeException;
 import android.os.Handler;
 import android.os.HandlerExecutor;
 import android.os.PowerManager;
@@ -77,6 +76,8 @@ public class Smart5gService extends SystemService {
 
     private static final long DISABLE_DELAY_MS = 5_000;
     private static final long POST_CALL_GUARD_MS = 4_000;
+    private static final long CALL_STATE_RETRY_DELAY_MS = 2_000;
+    private static final int MAX_CALL_STATE_RETRIES = 3;
     private static final long TRAFFIC_POLL_INTERVAL_MS = 1_000;
     private static final long TRAFFIC_THRESHOLD_BYTES_PER_SECOND = 1024 * 1024L;
     private static final long TRAFFIC_MARGIN_BYTES_PER_SECOND = 200 * 1024L;
@@ -89,6 +90,7 @@ public class Smart5gService extends SystemService {
     private static final int DEFAULT_NETWORK_CELLULAR = 1;
     private static final int DEFAULT_NETWORK_NON_CELLULAR = 2;
     private static final int CALL_STATE_UNINITIALIZED = -1;
+    private static final int RADIO_POWER_UNINITIALIZED = -1;
     private static final int NR_MODE_UNKNOWN = 0;
     private static final int NR_MODE_NONE = 1;
     private static final int NR_MODE_NSA = 2;
@@ -343,8 +345,6 @@ public class Smart5gService extends SystemService {
         mIsInteractive = mPowerManager.isInteractive();
         mIsDeviceIdleMode = mPowerManager.isDeviceIdleMode();
         mIsPowerSaveMode = mPowerManager.isPowerSaveMode();
-        mIsThermalRestricted = mPowerManager.getCurrentThermalStatus()
-                >= PowerManager.THERMAL_STATUS_SEVERE;
         mActiveDataSubId = SubscriptionManager.getDefaultDataSubscriptionId();
 
         final IntentFilter filter = new IntentFilter(ACTION_POWER_SAVE_MODE_CHANGED);
@@ -356,13 +356,18 @@ public class Smart5gService extends SystemService {
 
         mConnectivityManager.registerSystemDefaultNetworkCallback(
                 mDefaultNetworkCallback, mHandler);
-        mPowerManager.addThermalStatusListener(mHandlerExecutor, mThermalStatusListener);
+        try {
+            mIsThermalRestricted = mPowerManager.getCurrentThermalStatus()
+                    >= PowerManager.THERMAL_STATUS_SEVERE;
+            mPowerManager.addThermalStatusListener(mHandlerExecutor, mThermalStatusListener);
+        } catch (RuntimeException e) {
+            Slog.w(TAG, "Unable to monitor thermal status", e);
+        }
         mSubManager.addOnSubscriptionsChangedListener(mHandlerExecutor, mSubListener);
         try {
             mTelephonyManager.registerTelephonyCallback(
                     mHandlerExecutor, mActiveDataSubscriptionCallback);
-        } catch (SecurityException | IllegalStateException | NullPointerException
-                | DeadSystemRuntimeException e) {
+        } catch (RuntimeException e) {
             Slog.w(TAG, "Unable to monitor active data subscription", e);
         }
         if (mTetheringManager != null) {
@@ -515,6 +520,7 @@ public class Smart5gService extends SystemService {
         final int[] subscriptions = mSubManager.getActiveSubscriptionIdList();
         final int[] newSubIds = subscriptions != null ? subscriptions : new int[0];
         if (hasSameActiveSubscriptions(newSubIds)) {
+            retryFailedCallStateSubscriptions();
             refreshActiveDataSubIdFromFallback();
             return;
         }
@@ -539,35 +545,99 @@ public class Smart5gService extends SystemService {
         refreshActiveDataSubIdFromFallback();
     }
 
+    private void retryFailedCallStateSubscriptions() {
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            final SubscriptionState sub = mSubscriptions.valueAt(i);
+            if (sub.callStateFailed && sub.callState == CALL_STATE_UNINITIALIZED
+                    && sub.callStateRetryRunnable == null) {
+                sub.callStateRetryCount = 0;
+                registerSubscriptionCallback(sub);
+            }
+        }
+    }
+
     private void registerSubscriptionCallback(SubscriptionState sub) {
+        cancelCallStateRetry(sub);
+        unregisterSubscriptionCallback(sub);
+        sub.userAllowedNetworkTypes = null;
         try {
             final TelephonyManager tm = mTelephonyManager.createForSubscriptionId(sub.subId);
             final SubscriptionCallback callback = new SubscriptionCallback(sub, tm);
-            sub.callback = callback;
             tm.registerTelephonyCallback(mHandlerExecutor, callback);
-        } catch (SecurityException | IllegalStateException | NullPointerException
-                | DeadSystemRuntimeException e) {
+            sub.callback = callback;
+            sub.callStateFailed = false;
+            getUserAllowedNetworkTypes(tm, sub);
+            scheduleCallStateRetry(sub);
+        } catch (RuntimeException e) {
             Slog.w(TAG, "Unable to monitor call state for subId " + sub.subId, e);
+            scheduleCallStateRetry(sub);
         }
+    }
+
+    private void scheduleCallStateRetry(SubscriptionState sub) {
+        cancelCallStateRetry(sub);
+        final Runnable retryRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (sub.callStateRetryRunnable != this) {
+                    return;
+                }
+                sub.callStateRetryRunnable = null;
+                if (mSubscriptions.get(sub.subId) != sub) {
+                    return;
+                }
+                if (sub.callback != null && sub.callState != CALL_STATE_UNINITIALIZED) {
+                    sub.callStateRetryCount = 0;
+                    sub.callStateFailed = false;
+                    return;
+                }
+                if (sub.callStateRetryCount < MAX_CALL_STATE_RETRIES) {
+                    sub.callStateRetryCount++;
+                    dlog("Retrying call state registration for subId " + sub.subId
+                            + " (attempt " + sub.callStateRetryCount + ")");
+                    registerSubscriptionCallback(sub);
+                } else {
+                    Slog.w(TAG, "Call state uninitialized after retries for subId " + sub.subId);
+                    sub.callStateFailed = true;
+                    reevaluate();
+                }
+            }
+        };
+        sub.callStateRetryRunnable = retryRunnable;
+        mHandler.postDelayed(retryRunnable, CALL_STATE_RETRY_DELAY_MS);
+    }
+
+    private void cancelCallStateRetry(SubscriptionState sub) {
+        if (sub.callStateRetryRunnable != null) {
+            mHandler.removeCallbacks(sub.callStateRetryRunnable);
+            sub.callStateRetryRunnable = null;
+        }
+    }
+
+    private void unregisterSubscriptionCallback(SubscriptionState sub) {
+        if (sub.callback == null) {
+            return;
+        }
+        try {
+            sub.callback.mTelephonyManager.unregisterTelephonyCallback(sub.callback);
+        } catch (RuntimeException e) {
+            Slog.w(TAG, "Unable to unregister call state callback", e);
+        }
+        sub.callback = null;
     }
 
     private void unregisterSubscriptionCallbacks() {
         for (int i = 0; i < mSubscriptions.size(); i++) {
             final SubscriptionState sub = mSubscriptions.valueAt(i);
-            if (sub.callback == null) {
-                continue;
-            }
-            try {
-                sub.callback.mTelephonyManager.unregisterTelephonyCallback(sub.callback);
-            } catch (SecurityException | IllegalStateException | NullPointerException
-                    | DeadSystemRuntimeException e) {
-                Slog.w(TAG, "Unable to unregister call state callback", e);
-            }
-            sub.callback = null;
+            cancelCallStateRetry(sub);
+            sub.callStateRetryCount = 0;
+            sub.callStateFailed = false;
+            unregisterSubscriptionCallback(sub);
         }
     }
 
     private void handleActiveDataSubIdChanged(int callbackSubId) {
+        retryFailedCallStateSubscriptions();
         mHasActiveDataSubIdCallback = SubscriptionManager.isValidSubscriptionId(callbackSubId);
         setActiveDataSubId(mHasActiveDataSubIdCallback
                 ? callbackSubId : SubscriptionManager.getDefaultDataSubscriptionId());
@@ -615,11 +685,17 @@ public class Smart5gService extends SystemService {
     }
 
     private boolean isDataConnectionAllowed(int subId) {
+        final SubscriptionState sub = mSubscriptions.get(subId);
         try {
-            return mTelephonyManager.createForSubscriptionId(subId).isDataConnectionAllowed();
-        } catch (SecurityException | IllegalStateException | NullPointerException e) {
+            final boolean allowed =
+                    mTelephonyManager.createForSubscriptionId(subId).isDataConnectionAllowed();
+            if (sub != null) {
+                sub.lastDataAllowed = allowed;
+            }
+            return allowed;
+        } catch (RuntimeException e) {
             Slog.w(TAG, "Unable to read data state for subId " + subId, e);
-            return true;
+            return sub != null && sub.lastDataAllowed != null ? sub.lastDataAllowed : true;
         }
     }
 
@@ -635,7 +711,7 @@ public class Smart5gService extends SystemService {
             return;
         }
 
-        final boolean allowPowerReasonFallback = !hasActiveCall();
+        final boolean allowPowerReasonFallback = canUsePowerReasonFallback();
         for (int i = 0; i < mSubscriptions.size(); i++) {
             final SubscriptionState sub = mSubscriptions.valueAt(i);
             if (shouldDisable5g(sub)) {
@@ -749,11 +825,26 @@ public class Smart5gService extends SystemService {
     private boolean hasUninitializedCallState() {
         for (int i = 0; i < mSubscriptions.size(); i++) {
             final SubscriptionState sub = mSubscriptions.valueAt(i);
+            if (sub.callStateFailed) {
+                continue;
+            }
             if (sub.callback == null || sub.callState == CALL_STATE_UNINITIALIZED) {
                 return true;
             }
         }
         return false;
+    }
+
+    private boolean canUsePowerReasonFallback() {
+        if (hasActiveCall()) {
+            return false;
+        }
+        for (int i = 0; i < mSubscriptions.size(); i++) {
+            if (mSubscriptions.valueAt(i).callStateFailed) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private boolean hasActiveCall() {
@@ -796,7 +887,7 @@ public class Smart5gService extends SystemService {
                 }
                 if (!hasUninitializedCallState() && !mIsPostCallGuardActive
                         && shouldDisable5g(sub)) {
-                    set5gAllowed(sub, false, !hasActiveCall());
+                    set5gAllowed(sub, false, canUsePowerReasonFallback());
                 }
             }
         };
@@ -941,6 +1032,20 @@ public class Smart5gService extends SystemService {
         }
     }
 
+    private void reconcileNrDualConnectivityState(TelephonyManager tm, SubscriptionState sub) {
+        try {
+            if (tm.isRadioInterfaceCapabilitySupported(
+                    TelephonyManager.CAPABILITY_NR_DUAL_CONNECTIVITY_CONFIGURATION_AVAILABLE)) {
+                sub.nrDualConnectivityEnabled = tm.isNrDualConnectivityEnabled();
+            } else {
+                sub.nrDualConnectivityEnabled = null;
+            }
+        } catch (RuntimeException e) {
+            Slog.w(TAG, "Unable to query NR dual connectivity for subId " + sub.subId, e);
+            sub.nrDualConnectivityEnabled = null;
+        }
+    }
+
     private boolean set5gAllowedForPowerReason(
             TelephonyManager tm, int subId, boolean allowed) {
         final long currentTypes = tm.getAllowedNetworkTypesForReason(
@@ -1001,8 +1106,15 @@ public class Smart5gService extends SystemService {
         }
         long totalBytes = 0;
         for (String interfaceName : mCellularInterfaces) {
-            final long rxBytes = TrafficStats.getRxBytes(interfaceName);
-            final long txBytes = TrafficStats.getTxBytes(interfaceName);
+            final long rxBytes;
+            final long txBytes;
+            try {
+                rxBytes = TrafficStats.getRxBytes(interfaceName);
+                txBytes = TrafficStats.getTxBytes(interfaceName);
+            } catch (RuntimeException e) {
+                Slog.w(TAG, "Unable to read traffic stats for " + interfaceName, e);
+                return -1;
+            }
             if (rxBytes < 0 || txBytes < 0) {
                 return -1;
             }
@@ -1024,8 +1136,13 @@ public class Smart5gService extends SystemService {
         Runnable pendingDisableRunnable;
         Boolean nrDualConnectivityEnabled;
         Long userAllowedNetworkTypes;
+        Boolean lastDataAllowed;
         SubscriptionCallback callback;
+        Runnable callStateRetryRunnable;
+        int callStateRetryCount;
+        boolean callStateFailed;
         int callState = CALL_STATE_UNINITIALIZED;
+        int radioPowerState = RADIO_POWER_UNINITIALIZED;
         int nrMode = NR_MODE_UNKNOWN;
         int appliedRestriction = RESTRICTION_NONE;
 
@@ -1037,7 +1154,8 @@ public class Smart5gService extends SystemService {
     private final class SubscriptionCallback extends TelephonyCallback implements
             TelephonyCallback.CallStateListener, TelephonyCallback.DataEnabledListener,
             TelephonyCallback.ServiceStateListener,
-            TelephonyCallback.AllowedNetworkTypesListener {
+            TelephonyCallback.AllowedNetworkTypesListener,
+            TelephonyCallback.RadioPowerStateListener {
         private final SubscriptionState mSub;
         private final TelephonyManager mTelephonyManager;
 
@@ -1048,7 +1166,13 @@ public class Smart5gService extends SystemService {
 
         @Override
         public void onCallStateChanged(int state) {
-            if (mSub.callback != this || state == mSub.callState) {
+            if (mSub.callback != this) {
+                return;
+            }
+            cancelCallStateRetry(mSub);
+            mSub.callStateRetryCount = 0;
+            mSub.callStateFailed = false;
+            if (state == mSub.callState) {
                 return;
             }
             final boolean wasActiveCall = hasActiveCall();
@@ -1098,6 +1222,21 @@ public class Smart5gService extends SystemService {
             mSub.userAllowedNetworkTypes = allowedNetworkType;
             dlog("User allowed network types changed for subId " + mSub.subId
                     + ": " + allowedNetworkType);
+            reevaluate();
+        }
+
+        @Override
+        public void onRadioPowerStateChanged(int state) {
+            if (mSub.callback != this || state == mSub.radioPowerState) {
+                return;
+            }
+            mSub.radioPowerState = state;
+            dlog("Radio power state changed for subId " + mSub.subId + ": " + state);
+            if (state != TelephonyManager.RADIO_POWER_ON) {
+                mSub.nrDualConnectivityEnabled = null;
+                return;
+            }
+            reconcileNrDualConnectivityState(mTelephonyManager, mSub);
             reevaluate();
         }
     }
